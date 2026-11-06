@@ -14,6 +14,7 @@
 
 //! Connecting to servers
 
+pub mod admission;
 pub mod http;
 pub mod l4;
 #[cfg(feature = "any_tls")]
@@ -24,11 +25,17 @@ use crate::tls::connectors as tls;
 
 use crate::protocols::http::v1::ResponseParserConfig;
 use crate::protocols::l4::ext::attach_connect_local_addr;
+use crate::protocols::l4::stream::Stream as L4Stream;
 use crate::protocols::{GetSocketDigest, Stream};
 use crate::server::configuration::ServerConf;
 use crate::upstreams::peer::{Peer, ALPN};
 
 use crate::offload::OffloadRuntime;
+use admission::Admission;
+pub use admission::{
+    AdmissionCallback, AdmissionEvent, ConnectAdmission, DialOutcome, ServedFrom, SharedAdmission,
+    TripCause, CONNECT_ADMISSION_ABANDONED, CONNECT_ADMISSION_OVERFLOW,
+};
 pub use l4::Connect as L4Connect;
 use l4::{connect as l4_connect, BindTo};
 use log::{debug, error, warn};
@@ -41,7 +48,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tls::TlsConnector;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::runtime::Handle;
+use tokio::sync::{oneshot, Mutex, Notify, OwnedMappedMutexGuard, OwnedMutexGuard};
 
 #[derive(Clone, Debug)]
 pub(crate) struct IdleConnection {
@@ -117,6 +125,12 @@ pub struct ConnectorOptions {
     /// Optional callback for observing how long upstream connections stayed idle
     /// before leaving the keep-alive pool without reuse.
     pub keepalive_pool_callback: Option<PoolCallback>,
+    /// Optional callback for observing connection admission, for peers that set
+    /// [`PeerOptions::connect_admission`](crate::upstreams::peer::PeerOptions::connect_admission).
+    pub admission_callback: Option<AdmissionCallback>,
+    /// Admission state to share with other connectors, see [`SharedAdmission`]. `None` gives
+    /// this connector its own.
+    pub shared_admission: Option<SharedAdmission>,
 }
 
 impl ConnectorOptions {
@@ -155,6 +169,8 @@ impl ConnectorOptions {
             bind_to_v4,
             bind_to_v6,
             keepalive_pool_callback: None,
+            admission_callback: None,
+            shared_admission: None,
         }
     }
 
@@ -172,6 +188,8 @@ impl ConnectorOptions {
             bind_to_v4: vec![],
             bind_to_v6: vec![],
             keepalive_pool_callback: None,
+            admission_callback: None,
+            shared_admission: None,
         }
     }
 }
@@ -189,19 +207,23 @@ mod response_parser_config_tests {
     }
 }
 
+/// A pooled connection. The stream is taken out of the `Option` when the connection is reused.
+pub(crate) type PooledStream = Arc<Mutex<Option<Stream>>>;
+
 /// [TransportConnector] provides APIs to connect to servers via TCP or TLS with connection reuse
 pub struct TransportConnector {
     tls_ctx: tls::Connector,
-    /// The stream is taken out of the `Option` when the connection is reused.
-    connection_pool: Arc<ConnectionPool<Arc<Mutex<Option<Stream>>>>>,
-    offload: Option<OffloadRuntime>,
+    connection_pool: Arc<ConnectionPool<PooledStream>>,
+    offload: Option<Arc<OffloadRuntime>>,
     bind_to_v4: Vec<SocketAddr>,
     bind_to_v6: Vec<SocketAddr>,
-    preferred_http_version: PreferredHttpVersion,
+    preferred_http_version: Arc<PreferredHttpVersion>,
     /// Wrapped in `Arc` so external consumers (e.g. proxy services) can clone a reference
     /// for periodic metric reporting without needing access to the connector itself.
     unexpected_data_conn_count: Arc<AtomicU64>,
-    keepalive_pool_callback: Option<PoolCallback>,
+    /// Waiters and dials of peers that set
+    /// [`PeerOptions::connect_admission`](crate::upstreams::peer::PeerOptions::connect_admission).
+    admission: Arc<Admission>,
 }
 
 const DEFAULT_POOL_SIZE: usize = 128;
@@ -224,21 +246,43 @@ impl TransportConnector {
         let keepalive_pool_callback = options
             .as_ref()
             .and_then(|o| o.keepalive_pool_callback.clone());
+        let admission_callback = options.as_ref().and_then(|o| o.admission_callback.clone());
+        let shared_admission = options.as_mut().and_then(|o| o.shared_admission.take());
+        let tls_ctx = tls::Connector::new(options);
+        let connection_pool = Arc::new(ConnectionPool::new(pool_size));
+        let offload =
+            offload.map(|v| Arc::new(OffloadRuntime::new("upstream connect offload", v.0, v.1)));
+        let preferred_http_version = Arc::new(PreferredHttpVersion::new());
+        let unexpected_data_conn_count = Arc::new(AtomicU64::new(0));
+        let admission = Arc::new(Admission::new(
+            shared_admission,
+            admission::DialContext {
+                tls_ctx: tls_ctx.clone(),
+                offload: offload.clone(),
+                bind_to_v4: bind_to_v4.clone(),
+                bind_to_v6: bind_to_v6.clone(),
+                preferred_http_version: preferred_http_version.clone(),
+            },
+            connection_pool.clone(),
+            unexpected_data_conn_count.clone(),
+            keepalive_pool_callback,
+            admission_callback,
+        ));
         TransportConnector {
-            tls_ctx: tls::Connector::new(options),
-            connection_pool: Arc::new(ConnectionPool::new(pool_size)),
-            offload: offload.map(|v| OffloadRuntime::new("upstream connect offload", v.0, v.1)),
+            tls_ctx,
+            connection_pool,
+            offload,
             bind_to_v4,
             bind_to_v6,
-            preferred_http_version: PreferredHttpVersion::new(),
-            unexpected_data_conn_count: Arc::new(AtomicU64::new(0)),
-            keepalive_pool_callback,
+            preferred_http_version,
+            unexpected_data_conn_count,
+            admission,
         }
     }
 
     /// Connect to the given server [Peer]
     ///
-    /// No connection is reused.
+    /// No connection is reused, and [connection admission](admission) does not apply.
     pub async fn new_stream<P: Peer + Send + Sync + 'static>(&self, peer: &P) -> Result<Stream> {
         let rt = self
             .offload
@@ -275,50 +319,7 @@ impl TransportConnector {
         match self.connection_pool.get(&peer.reuse_hash()) {
             Some(s) => {
                 debug!("find reusable stream, trying to acquire it");
-                // Wait for the idle poll to release the stream, then move it out under the lock.
-                // The idle poll's guard keeps its own `Arc` for a moment after unlocking, so
-                // `Arc::try_unwrap` here could still see a second owner.
-                let stream = s.lock().await.take();
-                match stream {
-                    Some(mut stream) => {
-                        // test_reusable_stream: we assume server would never actively send data
-                        // first on an idle stream.
-                        #[cfg(unix)]
-                        if peer.matches_fd(stream.id())
-                            && test_reusable_stream(&mut stream, &self.unexpected_data_conn_count)
-                        {
-                            Some(stream)
-                        } else {
-                            None
-                        }
-                        #[cfg(windows)]
-                        {
-                            use std::os::windows::io::{AsRawSocket, RawSocket};
-                            struct WrappedRawSocket(RawSocket);
-                            impl AsRawSocket for WrappedRawSocket {
-                                fn as_raw_socket(&self) -> RawSocket {
-                                    self.0
-                                }
-                            }
-                            if peer.matches_sock(WrappedRawSocket(stream.id() as RawSocket))
-                                && test_reusable_stream(
-                                    &mut stream,
-                                    &self.unexpected_data_conn_count,
-                                )
-                            {
-                                Some(stream)
-                            } else {
-                                None
-                            }
-                        }
-                    }
-                    None => {
-                        // Unreachable: `pool.get()` hands each pooled entry to exactly one caller,
-                        // and only this function takes the stream out of the slot.
-                        error!("reusable stream was already taken");
-                        None
-                    }
-                }
+                take_pooled(s, peer, &self.unexpected_data_conn_count).await
             }
             None => {
                 debug!("No reusable connection found for {peer}");
@@ -333,6 +334,9 @@ impl TransportConnector {
     /// that protocol over the [Stream] supports connection reuse and the [Stream] itself is ready
     /// to be reused.
     ///
+    /// A request waiting for a connection under the same `key` (see [connection
+    /// admission](admission)) gets the [Stream] directly; otherwise it goes to the idle pool.
+    ///
     /// If a [Stream] is dropped instead of being returned via this function. it will be closed.
     pub fn release_stream(
         &self,
@@ -343,56 +347,66 @@ impl TransportConnector {
         if !test_reusable_stream(&mut stream, &self.unexpected_data_conn_count) {
             return;
         }
-        let id = stream.id();
-        let meta = ConnectionMeta::new(key, id);
-        debug!("Try to keepalive client session");
-        let pooled = Arc::new(Mutex::new(None));
-        let locked_stream = OwnedMutexGuard::map(
-            pooled
-                .clone()
-                .try_lock_owned()
-                .expect("newly created mutex must be unlocked"),
-            |slot| slot.insert(stream),
-        );
-        let (notify_close, watch_use) = self.connection_pool.put(&meta, pooled);
-        let idle_meta = IdleConnection::new(meta);
-        let pool = self.connection_pool.clone(); //clone the arc
-        let keepalive_pool_callback = self.keepalive_pool_callback.clone();
-        let rt = pingora_runtime::current_handle();
-        rt.spawn(async move {
-            if pool
-                .idle_poll(
-                    locked_stream,
-                    &idle_meta.connection,
-                    idle_timeout,
-                    notify_close,
-                    watch_use,
-                )
-                .await
-            {
-                if let Some(callback) = keepalive_pool_callback {
-                    callback(idle_meta.elapsed());
-                }
-            }
-        });
+        // The caller's runtime watches the connection while it is idle.
+        let runtime = pingora_runtime::current_handle();
+        self.admission.release(&runtime, key, stream, idle_timeout);
     }
 
     /// Get a stream to the given server [Peer]
     ///
     /// This function will try to find a reusable [Stream] first. If there is none, a new connection
-    /// will be made to the server.
+    /// will be made to the server, unless the peer sets
+    /// [`PeerOptions::connect_admission`](crate::upstreams::peer::PeerOptions::connect_admission):
+    /// then the request waits for a released or newly dialed connection, see [admission].
     ///
     /// The returned boolean will indicate whether the stream is reused.
     pub async fn get_stream<P: Peer + Send + Sync + 'static>(
         &self,
         peer: &P,
     ) -> Result<(Stream, bool)> {
+        // The same steps as `get_stream_or_abandon`: calling it would make every connect future
+        // larger.
         let reused_stream = self.reused_stream(peer).await;
         if let Some(s) = reused_stream {
-            Ok((s, true))
-        } else {
-            let s = self.new_stream(peer).await?;
-            Ok((s, false))
+            return Ok((s, true));
+        }
+        match peer
+            .get_peer_options()
+            .and_then(|o| o.connect_admission.as_ref())
+        {
+            None => {
+                let s = self.new_stream(peer).await?;
+                Ok((s, false))
+            }
+            Some(adm) => self.admission.wait(peer, adm, &mut || false).await,
+        }
+    }
+
+    /// Like [`Self::get_stream`], but a request that waits under [admission] calls `client_gone`
+    /// each time it gets a connection, and again once the idle watch has let go of a pooled one.
+    /// If it returns true, the client the request serves has gone: the request passes the
+    /// connection on, to the next waiter or the idle pool, and fails with
+    /// [`CONNECT_ADMISSION_ABANDONED`].
+    ///
+    /// `client_gone` must not block. It is not called for peers without admission.
+    pub async fn get_stream_or_abandon<P: Peer + Send + Sync + 'static>(
+        &self,
+        peer: &P,
+        client_gone: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<(Stream, bool)> {
+        let reused_stream = self.reused_stream(peer).await;
+        if let Some(s) = reused_stream {
+            return Ok((s, true));
+        }
+        match peer
+            .get_peer_options()
+            .and_then(|o| o.connect_admission.as_ref())
+        {
+            None => {
+                let s = self.new_stream(peer).await?;
+                Ok((s, false))
+            }
+            Some(adm) => self.admission.wait(peer, adm, client_gone).await,
         }
     }
 
@@ -451,6 +465,8 @@ async fn do_connect_inner<P: Peer + Send + Sync>(
     tls_ctx: &TlsConnector,
     offload_wait_duration: Option<Duration>,
 ) -> Result<Stream> {
+    // The same steps as `connect_l4` and `connect_tls`, inline: calling them would make every
+    // connect future larger.
     let l4_connect_start = Instant::now();
     let mut stream = l4_connect(peer, bind_to).await?;
     stream.set_establishment_timing(l4_connect_start.elapsed(), offload_wait_duration);
@@ -467,6 +483,226 @@ async fn do_connect_inner<P: Peer + Send + Sync>(
         Ok(Box::new(tls_stream))
     } else {
         Ok(Box::new(stream))
+    }
+}
+
+/// Dial for [connection admission](admission): `connection_timeout`, or `handshake_timeout`
+/// without it, bounds the TCP connect or custom L4 connect, `handshake_timeout` bounds the TLS
+/// handshake, and `total_connection_timeout` does not apply.
+async fn admission_dial<P: Peer + Send + Sync>(
+    peer: &P,
+    bind_to: Option<BindTo>,
+    alpn_override: Option<ALPN>,
+    tls_ctx: &TlsConnector,
+    offload_wait_duration: Option<Duration>,
+    handshake_timeout: Duration,
+) -> Result<Stream> {
+    // `connection_timeout` bounds only a plain TCP connect, so cap the others, and a TCP connect
+    // without it, so that a dial cannot hold its admission slot indefinitely.
+    let custom_l4 = peer
+        .get_peer_options()
+        .is_some_and(|o| o.custom_l4.is_some());
+    let l4 = connect_l4(peer, bind_to, offload_wait_duration);
+    let stream = match peer.connection_timeout() {
+        Some(_) if !custom_l4 => l4.await?,
+        timeout => {
+            let cap = timeout.unwrap_or(handshake_timeout);
+            match pingora_timeout::timeout(cap, l4).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Error::e_explain(
+                        ConnectTimedout,
+                        format!("connecting to server {peer}, admission dial timeout {cap:?}"),
+                    )
+                }
+            }
+        }
+    };
+    if !peer.tls() {
+        return Ok(Box::new(stream));
+    }
+    // tls::connect bounds the handshake by `connection_timeout()`, so a copy of the peer carries
+    // the handshake timeout there. Peers without mutable options get it applied on top instead,
+    // and then the shorter of the two applies.
+    let mut tls_peer = peer.clone();
+    let carried = match tls_peer.get_mut_peer_options() {
+        Some(options) => {
+            options.connection_timeout = Some(handshake_timeout);
+            true
+        }
+        None => false,
+    };
+    if carried {
+        return connect_tls(stream, &tls_peer, alpn_override, tls_ctx).await;
+    }
+    match pingora_timeout::timeout(
+        handshake_timeout,
+        connect_tls(stream, peer, alpn_override, tls_ctx),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Error::e_explain(
+            ConnectTimedout,
+            format!("TLS handshake with server {peer}, handshake timeout {handshake_timeout:?}"),
+        ),
+    }
+}
+
+async fn connect_l4<P: Peer + Send + Sync>(
+    peer: &P,
+    bind_to: Option<BindTo>,
+    offload_wait_duration: Option<Duration>,
+) -> Result<L4Stream> {
+    let l4_connect_start = Instant::now();
+    let mut stream = l4_connect(peer, bind_to).await?;
+    stream.set_establishment_timing(l4_connect_start.elapsed(), offload_wait_duration);
+    Ok(stream)
+}
+
+async fn connect_tls<P: Peer + Send + Sync>(
+    stream: L4Stream,
+    peer: &P,
+    alpn_override: Option<ALPN>,
+    tls_ctx: &TlsConnector,
+) -> Result<Stream> {
+    // Capture the local address before the handshake consumes the stream, so a TLS failure
+    // can still report the address we connected from.
+    // Arc clone plus a copy of the small SocketAddr, negligible next to the handshake.
+    let local_addr = stream
+        .get_socket_digest()
+        .and_then(|digest| digest.local_addr().and_then(|addr| addr.as_inet()).copied());
+    let tls_stream = tls::connect(stream, peer, alpn_override, tls_ctx)
+        .await
+        .map_err(|e| attach_connect_local_addr(e, local_addr))?;
+    Ok(Box::new(tls_stream))
+}
+
+/// Put a reusable `stream` into the idle `pool` and watch it on `runtime` until it is reused,
+/// evicted, closed or idle for `idle_timeout`.
+fn pool_stream(
+    pool: &Arc<ConnectionPool<PooledStream>>,
+    runtime: &Handle,
+    stream: Stream,
+    key: u64,
+    idle_timeout: Option<Duration>,
+    keepalive_pool_callback: &Option<PoolCallback>,
+) {
+    pool_put(pool, stream, key).spawn(runtime, idle_timeout, keepalive_pool_callback);
+}
+
+/// A connection just put into the idle pool, to watch until it is reused, evicted, closed or idle
+/// for too long.
+struct IdleWatch {
+    pool: Arc<ConnectionPool<PooledStream>>,
+    locked_stream: OwnedMappedMutexGuard<Option<Stream>, Stream>,
+    idle_meta: IdleConnection,
+    notify_close: Arc<Notify>,
+    watch_use: oneshot::Receiver<bool>,
+}
+
+/// Put a reusable `stream` into the idle `pool`. Spawn the returned watch right away.
+fn pool_put(pool: &Arc<ConnectionPool<PooledStream>>, stream: Stream, key: u64) -> IdleWatch {
+    let id = stream.id();
+    let meta = ConnectionMeta::new(key, id);
+    debug!("Try to keepalive client session");
+    let pooled = Arc::new(Mutex::new(None));
+    let locked_stream = OwnedMutexGuard::map(
+        pooled
+            .clone()
+            .try_lock_owned()
+            .expect("newly created mutex must be unlocked"),
+        |slot| slot.insert(stream),
+    );
+    let (notify_close, watch_use) = pool.put(&meta, pooled);
+    IdleWatch {
+        pool: pool.clone(),
+        locked_stream,
+        idle_meta: IdleConnection::new(meta),
+        notify_close,
+        watch_use,
+    }
+}
+
+impl IdleWatch {
+    /// Watches the connection on `runtime`.
+    fn spawn(
+        self,
+        runtime: &Handle,
+        idle_timeout: Option<Duration>,
+        keepalive_pool_callback: &Option<PoolCallback>,
+    ) {
+        let keepalive_pool_callback = keepalive_pool_callback.clone();
+        runtime.spawn(async move {
+            let IdleWatch {
+                pool,
+                locked_stream,
+                idle_meta,
+                notify_close,
+                watch_use,
+            } = self;
+            if pool
+                .idle_poll(
+                    locked_stream,
+                    &idle_meta.connection,
+                    idle_timeout,
+                    notify_close,
+                    watch_use,
+                )
+                .await
+            {
+                if let Some(callback) = keepalive_pool_callback {
+                    callback(idle_meta.elapsed());
+                }
+            }
+        });
+    }
+}
+
+/// Take the stream out of a connection that [ConnectionPool::get] returned, if it is still
+/// usable for `peer`.
+async fn take_pooled<P: Peer + Send + Sync>(
+    pooled: PooledStream,
+    peer: &P,
+    unexpected_data_conn_count: &AtomicU64,
+) -> Option<Stream> {
+    // Wait for the idle poll to release the stream, then move it out under the lock.
+    // The idle poll's guard keeps its own `Arc` for a moment after unlocking, so
+    // `Arc::try_unwrap` here could still see a second owner.
+    let stream = pooled.lock().await.take();
+    match stream {
+        Some(mut stream) => {
+            // test_reusable_stream: we assume server would never actively send data
+            // first on an idle stream.
+            (stream_matches_peer(&stream, peer)
+                && test_reusable_stream(&mut stream, unexpected_data_conn_count))
+            .then_some(stream)
+        }
+        None => {
+            // Unreachable: `pool.get()` hands each pooled entry to exactly one caller,
+            // and only this function takes the stream out of the slot.
+            error!("reusable stream was already taken");
+            None
+        }
+    }
+}
+
+/// Whether `stream` is connected to the address of `peer`.
+fn stream_matches_peer<P: Peer>(stream: &Stream, peer: &P) -> bool {
+    #[cfg(unix)]
+    {
+        peer.matches_fd(stream.id())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawSocket, RawSocket};
+        struct WrappedRawSocket(RawSocket);
+        impl AsRawSocket for WrappedRawSocket {
+            fn as_raw_socket(&self) -> RawSocket {
+                self.0
+            }
+        }
+        peer.matches_sock(WrappedRawSocket(stream.id() as RawSocket))
     }
 }
 

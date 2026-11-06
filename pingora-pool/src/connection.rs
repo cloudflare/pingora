@@ -207,6 +207,8 @@ impl<S> ConnectionPool<S> {
     ///
     /// Holding the guard through [`PoolNode::insert`] prevents empty-node cleanup
     /// from removing the map entry between looking it up and repopulating it.
+    // Connection admission in pingora-core relies on this insert holding the shard write lock
+    // and on `get` looking up under the shard read lock: see `Admission::counters` there.
     fn insert_pool_connection(&self, key: GroupKey, id: ID, connection: PoolConnection<S>) {
         let pool_node = self
             .pools
