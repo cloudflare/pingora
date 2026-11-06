@@ -14,7 +14,7 @@
 
 //! Defines where to connect to and how to connect to a remote server
 
-use crate::connectors::{l4::BindTo, L4Connect};
+use crate::connectors::{l4::BindTo, ConnectAdmission, L4Connect};
 use crate::protocols::l4::socket::SocketAddr;
 use crate::protocols::tls::CaType;
 #[cfg(feature = "s2n")]
@@ -511,6 +511,10 @@ pub enum H1UpgradePolicy {
 pub struct PeerOptions {
     pub bind_to: Option<BindTo>,
     pub connection_timeout: Option<Duration>,
+    /// With [`Self::connect_admission`] set, this bounds how long a request waits for a released
+    /// or newly dialed connection instead of its own dial, and the admission's
+    /// [`handshake_timeout`](crate::connectors::ConnectAdmission::handshake_timeout) applies when
+    /// it is `None`.
     pub total_connection_timeout: Option<Duration>,
     pub read_timeout: Option<Duration>,
     pub idle_timeout: Option<Duration>,
@@ -569,6 +573,18 @@ pub struct PeerOptions {
     ///
     /// **Note:** This field is unstable and may be removed or changed in future versions.
     pub tls_write_coalescing: bool,
+    /// Queue for a connection and bound dialing to this peer instead of dialing on every pool
+    /// miss. `None`, the default, reuses an idle connection or dials immediately.
+    /// See [`crate::connectors::admission`]. It is not part of the connection reuse key: peers
+    /// with and without it share pooled connections, and a released connection goes to any
+    /// waiter for the same `reuse_hash`.
+    ///
+    /// A waiting request notices that its client has gone only through the check passed to
+    /// [`get_stream_or_abandon`](crate::connectors::TransportConnector::get_stream_or_abandon); see
+    /// the module docs.
+    ///
+    /// **Note:** This field is unstable and may be removed or changed in future versions.
+    pub connect_admission: Option<ConnectAdmission>,
     /// use Arc because Clone is required but not allowed in trait object
     pub tracer: Option<Tracer>,
     /// A custom L4 connector to use to establish new L4 connections
@@ -652,6 +668,7 @@ impl PeerOptions {
             second_keyshare: true, // default true and noop when not using PQ curves
             tcp_fast_open: false,
             tls_write_coalescing: false,
+            connect_admission: None,
             tracer: None,
             custom_l4: None,
             upstream_tcp_sock_tweak_hook: None,
