@@ -22,7 +22,7 @@ pub use s2n_tls::{
     config::{Builder as ConfigBuilder, Config},
     connection::{Builder as ConnectionBuilder, Connection},
     enums::{ClientAuthType, Mode, PskHmac},
-    error::Error as S2NError,
+    error::{Error as S2NError, ErrorType as S2NErrorType},
     psk::Psk,
     security::{Policy as S2NPolicy, DEFAULT_TLS13},
 };

@@ -221,6 +221,10 @@ pub struct ConnectAdmission {
     /// a custom L4 connect when it is not, and the wait when
     /// [`PeerOptions::total_connection_timeout`] is not set. Default: 10 s.
     ///
+    /// With s2n, a failed handshake, such as a rejected server certificate, is reported only
+    /// after the peer's `max_blinding_delay`, 30 s by default. A dial whose handshake timeout
+    /// ends first counts as timed out, not as rejected, so the breaker does not see it.
+    ///
     /// [`Peer::get_mut_peer_options`]: crate::upstreams::peer::Peer::get_mut_peer_options
     /// [`PeerOptions::connection_timeout`]: crate::upstreams::peer::PeerOptions::connection_timeout
     /// [`PeerOptions::total_connection_timeout`]: crate::upstreams::peer::PeerOptions::total_connection_timeout
@@ -4790,6 +4794,53 @@ mod tests {
             let mut adm = admission(1);
             adm.handshake_timeout = Duration::from_millis(200);
             adm
+        }
+
+        #[tokio::test]
+        async fn rejected_server_certificates_trip_the_breaker_of_their_reuse_hash() {
+            // A server whose self-signed certificate the client does not trust.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let dir = env!("CARGO_MANIFEST_DIR");
+            let (cert, key) = (
+                format!("{dir}/tests/keys/server.crt"),
+                format!("{dir}/tests/keys/key.pem"),
+            );
+            let acceptor = crate::listeners::tls::TlsSettings::intermediate(&cert, &key)
+                .unwrap()
+                .build();
+            let acceptor = Arc::new(acceptor);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _ = acceptor.tls_handshake(L4Stream::from(stream)).await;
+                    });
+                }
+            });
+
+            let (connector, events) = connector(None);
+            let mut peer = HttpPeer::new(addr, true, "openrusty.org".into()).unwrap();
+            peer.options.total_connection_timeout = Some(Duration::from_secs(2));
+            peer.options.connect_admission = Some(with_breaker(admission(1), 2));
+            // Otherwise s2n reports the rejection only after the handshake timeout.
+            #[cfg(feature = "s2n")]
+            {
+                peer.options.max_blinding_delay = Some(0);
+            }
+            let e = connector.get_stream(&peer).await.unwrap_err();
+            assert_eq!(e.etype(), &InvalidCert, "{e}");
+            assert_eq!(
+                outcomes(&events),
+                [DialOutcome::CertRejected, DialOutcome::CertRejected]
+            );
+            assert_eq!(
+                count(&events, |e| *e
+                    == AdmissionEvent::Tripped {
+                        cause: TripCause::CertRejected
+                    }),
+                1
+            );
         }
 
         #[tokio::test]
