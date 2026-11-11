@@ -18,13 +18,24 @@
 //! failed before writing its request is released without being abandoned.
 
 use super::*;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 /// Nothing is admitted into it: each attempt fails before its request is written.
 static PRE_WRITE_FAILURE_CACHE: LazyLock<MemCache> = LazyLock::new(MemCache::new);
 
 /// Nothing is admitted into it either: each fill fails before its response is complete.
 static POST_WRITE_FAILURE_CACHE: LazyLock<MemCache> = LazyLock::new(MemCache::new);
+
+/// The proxy took the session's request driver once and ran the whole attempt, through connector
+/// release, inside it.
+fn assert_driven_once(driver_takes: &AtomicUsize, outside_driver: &Mutex<Vec<&'static str>>) {
+    assert_eq!(driver_takes.load(Ordering::Relaxed), 1);
+    let outside = outside_driver.lock().unwrap();
+    assert!(
+        outside.is_empty(),
+        "custom session operations ran outside the request driver: {outside:?}"
+    );
+}
 
 async fn assert_pre_write_failure_does_not_abandon(failure: PreWriteFailure) {
     let observed = Arc::new(Observations {
@@ -35,6 +46,8 @@ async fn assert_pre_write_failure_does_not_abandon(failure: PreWriteFailure) {
     let upstream = CustomUpstream::new();
     let abandon_calls = Arc::clone(&upstream.abandon_calls);
     let request_headers_written = Arc::clone(&upstream.request_headers_written);
+    let driver_takes = Arc::clone(&upstream.driver_takes);
+    let outside_driver = Arc::clone(&upstream.outside_driver);
     let server = RunningProxy::start(
         CacheFillProxy {
             cache: &*PRE_WRITE_FAILURE_CACHE,
@@ -71,6 +84,7 @@ async fn assert_pre_write_failure_does_not_abandon(failure: PreWriteFailure) {
         observed.finished.notified(),
     )
     .await;
+    assert_driven_once(&driver_takes, &outside_driver);
     assert_eq!(request_headers_written.load(Ordering::Relaxed), 0);
     assert!(
         abandon_calls.lock().unwrap().is_empty(),
@@ -106,6 +120,8 @@ async fn assert_post_write_failure(path: &'static str, client_event: Client, opt
     let abandon_calls = Arc::clone(&upstream.abandon_calls);
     let request_headers_written = Arc::clone(&upstream.request_headers_written);
     let releases = Arc::clone(&upstream.releases);
+    let driver_takes = Arc::clone(&upstream.driver_takes);
+    let outside_driver = Arc::clone(&upstream.outside_driver);
     let server = RunningProxy::start(
         CacheFillProxy {
             cache: &*POST_WRITE_FAILURE_CACHE,
@@ -178,6 +194,7 @@ async fn assert_post_write_failure(path: &'static str, client_event: Client, opt
         observed.finished.notified(),
     )
     .await;
+    assert_driven_once(&driver_takes, &outside_driver);
     if let Some(rest) = rest {
         assert!(
             rest.is_empty(),
