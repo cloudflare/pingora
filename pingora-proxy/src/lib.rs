@@ -505,38 +505,51 @@ where
                         (server_reused, error)
                     }
                     ClientSession::Custom(mut c) => {
-                        let mut request_write_attempted = false;
-                        let (server_reused, error) = self
-                            .proxy_to_custom_upstream(
-                                session,
-                                &mut c,
-                                client_reused,
-                                &peer,
-                                ctx,
-                                &mut request_write_attempted,
-                            )
-                            .await;
-                        if request_write_attempted
-                            && error.as_ref().is_some_and(|e| {
-                                session.downstream_abandoned_during_cache_fill()
-                                    || session.is_cache_fill_cancellation(e)
+                        use pingora_core::protocols::http::custom::client::RequestDriver;
+                        // Every use of `c`, through release, must finish inside `run`: once
+                        // the driver is taken, the session's transport work only progresses
+                        // while this future is polled. A path that cannot keep that should
+                        // not take the driver.
+                        let driver = c.take_request_driver();
+                        let session = &mut *session;
+                        let ctx = &mut *ctx;
+                        let peer = &*peer;
+                        driver
+                            .run(async move {
+                                let mut request_write_attempted = false;
+                                let (server_reused, error) = self
+                                    .proxy_to_custom_upstream(
+                                        session,
+                                        &mut c,
+                                        client_reused,
+                                        peer,
+                                        ctx,
+                                        &mut request_write_attempted,
+                                    )
+                                    .await;
+                                if request_write_attempted
+                                    && error.as_ref().is_some_and(|e| {
+                                        session.downstream_abandoned_during_cache_fill()
+                                            || session.is_cache_fill_cancellation(e)
+                                    })
+                                {
+                                    // Once the downstream is abandoned, the attempt can stop reading
+                                    // mid-response, where a connected request would have read on, and
+                                    // leave the session with no signal of where it left off, so it must
+                                    // not be reused. Abandon before releasing rather than skipping
+                                    // release outright, so the connector's own bookkeeping still runs.
+                                    // Once its request header is written, any other failed attempt is
+                                    // already abandoned by `proxy_to_custom_upstream`, so widening this
+                                    // condition would abandon that session twice.
+                                    c.abandon("proxy attempt failed").await;
+                                }
+                                let session = ClientSession::Custom(c);
+                                self.client_upstream
+                                    .release_http_session(session, peer, peer.idle_timeout())
+                                    .await;
+                                (server_reused, error)
                             })
-                        {
-                            // Once the downstream is abandoned, the attempt can stop reading
-                            // mid-response, where a connected request would have read on, and
-                            // leave the session with no signal of where it left off, so it must
-                            // not be reused. Abandon before releasing rather than skipping
-                            // release outright, so the connector's own bookkeeping still runs.
-                            // Once its request header is written, any other failed attempt is
-                            // already abandoned by `proxy_to_custom_upstream`, so widening this
-                            // condition would abandon that session twice.
-                            c.abandon("proxy attempt failed").await;
-                        }
-                        let session = ClientSession::Custom(c);
-                        self.client_upstream
-                            .release_http_session(session, &*peer, peer.idle_timeout())
-                            .await;
-                        (server_reused, error)
+                            .await
                     }
                 };
                 (

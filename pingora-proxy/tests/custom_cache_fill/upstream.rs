@@ -18,14 +18,16 @@ use futures::Stream;
 use http::HeaderMap;
 use pingora_core::connectors::http::custom::{Connection, Connector};
 use pingora_core::protocols::http::custom::{
-    client::Session, BodyWrite, CustomMessageWrite, CUSTOM_MESSAGE_QUEUE_SIZE,
+    client::{RequestDriver, Session},
+    BodyWrite, CustomMessageWrite, CUSTOM_MESSAGE_QUEUE_SIZE,
 };
 use pingora_core::protocols::{l4::socket::SocketAddr, Digest, UniqueIDType};
 use pingora_core::upstreams::peer::Peer;
 use pingora_error::{Error, ErrorType, Result};
 use pingora_http::{RequestHeader, ResponseHeader};
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -46,6 +48,46 @@ pub struct CustomUpstream {
     pub releases: Arc<AtomicUsize>,
     /// Fired once the session reads the terminal `None` of the response body.
     pub body_drained: Arc<Notify>,
+    /// Request drivers the proxy took from the custom session, shared with tests.
+    pub driver_takes: Arc<AtomicUsize>,
+    /// Session operations (request header write, abandon, shutdown, release) that ran while the
+    /// proxy was not polling the attempt through the request driver, shared with tests.
+    pub outside_driver: Arc<Mutex<Vec<&'static str>>>,
+}
+
+/// Whether the proxy is currently polling the attempt through the session's request driver.
+#[derive(Clone, Default)]
+struct DriverState {
+    polling: Arc<AtomicBool>,
+    outside: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl DriverState {
+    fn record(&self, operation: &'static str) {
+        if !self.polling.load(Ordering::Relaxed) {
+            self.outside.lock().unwrap().push(operation);
+        }
+    }
+}
+
+/// Marks the attempt as driven for exactly as long as the proxy polls it.
+struct RecordingDriver(Arc<AtomicBool>);
+
+impl RequestDriver for RecordingDriver {
+    fn run<F>(self, request: F) -> impl Future<Output = F::Output> + Send
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        let polling = self.0;
+        let mut request = Box::pin(request);
+        std::future::poll_fn(move |cx| {
+            polling.store(true, Ordering::Relaxed);
+            let poll = request.as_mut().poll(cx);
+            polling.store(false, Ordering::Relaxed);
+            poll
+        })
+    }
 }
 
 impl CustomUpstream {
@@ -72,6 +114,8 @@ impl CustomUpstream {
         let request_headers_written = Arc::new(AtomicUsize::new(0));
         let releases = Arc::new(AtomicUsize::new(0));
         let body_drained = Arc::new(Notify::new());
+        let driver_takes = Arc::new(AtomicUsize::new(0));
+        let driver = DriverState::default();
         let (custom_tx, custom_rx) = mpsc::channel(CUSTOM_MESSAGE_QUEUE_SIZE);
         let (body_tx, body_rx) = mpsc::channel(1);
         let mut response = ResponseHeader::build(200, None).unwrap();
@@ -93,8 +137,11 @@ impl CustomUpstream {
                     abandon_calls: Arc::clone(&abandon_calls),
                     request_headers_written: Arc::clone(&request_headers_written),
                     body_drained: Arc::clone(&body_drained),
+                    driver_takes: Arc::clone(&driver_takes),
+                    driver: driver.clone(),
                 })),
                 releases: Arc::clone(&releases),
+                driver: driver.clone(),
             },
             producer: StreamingProducer {
                 header: None,
@@ -105,6 +152,8 @@ impl CustomUpstream {
             request_headers_written,
             releases,
             body_drained,
+            driver_takes,
+            outside_driver: driver.outside,
         }
     }
 }
@@ -198,6 +247,7 @@ impl StreamingProducer {
 pub struct StreamingConnector {
     session: Mutex<Option<StreamingSession>>,
     releases: Arc<AtomicUsize>,
+    driver: DriverState,
 }
 
 #[async_trait]
@@ -230,6 +280,7 @@ impl Connector for StreamingConnector {
         _peer: &P,
         _idle_timeout: Option<Duration>,
     ) {
+        self.driver.record("release");
         self.releases.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -244,11 +295,19 @@ pub struct StreamingSession {
     abandon_calls: Arc<Mutex<Vec<String>>>,
     request_headers_written: Arc<AtomicUsize>,
     body_drained: Arc<Notify>,
+    driver_takes: Arc<AtomicUsize>,
+    driver: DriverState,
 }
 
 #[async_trait]
 impl Session for StreamingSession {
+    fn take_request_driver(&mut self) -> impl RequestDriver + 'static {
+        self.driver_takes.fetch_add(1, Ordering::Relaxed);
+        RecordingDriver(Arc::clone(&self.driver.polling))
+    }
+
     async fn write_request_header(&mut self, request: Box<RequestHeader>, end: bool) -> Result<()> {
+        self.driver.record("write_request_header");
         self.request_headers_written.fetch_add(1, Ordering::Relaxed);
         assert_eq!(request.method, http::Method::GET);
         assert!(end);
@@ -293,6 +352,7 @@ impl Session for StreamingSession {
     }
 
     async fn shutdown(&mut self, code: u32, ctx: &str) {
+        self.driver.record("shutdown");
         self.abandon_calls
             .lock()
             .unwrap()
@@ -300,6 +360,7 @@ impl Session for StreamingSession {
     }
 
     async fn abandon(&mut self, ctx: &str) {
+        self.driver.record("abandon");
         self.abandon_calls
             .lock()
             .unwrap()
