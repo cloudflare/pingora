@@ -445,19 +445,35 @@ where
     }
 
     // return bool: server_session can be reused, and error if any
+    //
+    // `h1_retry` holds the reuse hashes of the peers that downgraded this request from h2. It is
+    // filled here and carried across the retries of one request, which may alternate between
+    // peers.
     async fn proxy_to_upstream(
         &self,
         session: &mut Session<DS>,
         ctx: &mut <SV as ProxyHttp<DS>>::CTX,
+        h1_retry: &mut Vec<u64>,
     ) -> (bool, Option<Box<Error>>)
     where
         SV: ProxyHttp<DS> + Send + Sync,
         <SV as ProxyHttp<DS>>::CTX: Send + Sync,
     {
-        let peer = match self.inner.upstream_peer(session, ctx).await {
+        let mut peer = match self.inner.upstream_peer(session, ctx).await {
             Ok(p) => p,
             Err(e) => return (false, Some(e)),
         };
+
+        // This request was downgraded by this peer, so retry it over HTTP/1.1 only. Other pooled
+        // h2 connections to the peer are left for requests that work over h2, but they would
+        // reset this request again.
+        if h1_retry.contains(&peer.reuse_hash())
+            && peer
+                .get_alpn()
+                .is_none_or(|alpn| alpn.get_min_http_version() == 1)
+        {
+            peer.options.set_http_version(1, 1);
+        }
 
         let client_session = self.client_upstream.get_http_session(&*peer).await;
         match client_session {
@@ -479,10 +495,6 @@ where
                         let (server_reused, mut error) = self
                             .proxy_to_h2_upstream(session, &mut h2, client_reused, &peer, ctx)
                             .await;
-                        let session = ClientSession::H2(h2);
-                        self.client_upstream
-                            .release_http_session(session, &*peer, peer.idle_timeout())
-                            .await;
 
                         if let Some(e) = error.as_mut() {
                             // try to downgrade if A. origin says so or B. origin sends an invalid
@@ -492,15 +504,30 @@ where
                                     .get_alpn()
                                     .is_none_or(|alpn| alpn.get_min_http_version() == 1)
                                 {
-                                    // Add the peer to prefer h1 so that all following requests
+                                    // Add the peer to prefer h1 so that new connections to it
                                     // will use h1
                                     self.client_upstream.prefer_h1(&*peer);
+                                    // The connector reuses a pooled h2 connection before it
+                                    // consults the h1 preference, and a stream reset leaves this
+                                    // connection usable, so take it out of the pool.
+                                    h2.conn.mark_shutdown();
+                                    // Other pooled h2 connections to the peer are still picked
+                                    // first, so make this request's retries skip h2 entirely.
+                                    let hash = peer.reuse_hash();
+                                    if !h1_retry.contains(&hash) {
+                                        h1_retry.push(hash);
+                                    }
                                 } else {
                                     // the peer doesn't allow downgrading to h1 (e.g. gRPC)
                                     e.retry = false.into();
                                 }
                             }
                         }
+
+                        let session = ClientSession::H2(h2);
+                        self.client_upstream
+                            .release_http_session(session, &*peer, peer.idle_timeout())
+                            .await;
 
                         (server_reused, error)
                     }
@@ -1641,11 +1668,14 @@ where
 
         let mut server_reuse = false;
         let mut proxy_error: Option<Box<Error>> = None;
+        let mut h1_retry: Vec<u64> = Vec::new();
 
         while retries < self.max_retries {
             retries += 1;
 
-            let (reuse, e) = self.proxy_to_upstream(&mut session, &mut ctx).await;
+            let (reuse, e) = self
+                .proxy_to_upstream(&mut session, &mut ctx, &mut h1_retry)
+                .await;
             server_reuse = reuse;
 
             match e {
