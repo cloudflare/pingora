@@ -3366,7 +3366,7 @@ mod test_cache {
         let res = reqwest::get(url).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_miss_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(headers["x-upstream-status"], "200");
         assert_eq!(res.text().await.unwrap(), "hello world");
@@ -3374,12 +3374,12 @@ mod test_cache {
         let res = reqwest::get(url).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_hit_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "hit");
         assert!(headers.get("x-upstream-status").is_none());
         assert_eq!(res.text().await.unwrap(), "hello world");
 
-        assert_eq!(cache_miss_epoch, cache_hit_epoch);
+        assert_eq!(cache_miss_origin_request, cache_hit_origin_request);
 
         sleep(Duration::from_millis(1100)).await; // ttl is 1
 
@@ -3395,8 +3395,8 @@ mod test_cache {
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(headers["x-upstream-status"], "200");
-        let cache_miss_epoch2 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
-        assert!(cache_miss_epoch != cache_miss_epoch2);
+        let cache_miss_origin_request2 = headers["x-origin-request-id"].clone();
+        assert_ne!(cache_miss_origin_request, cache_miss_origin_request2);
         assert_eq!(res.text().await.unwrap(), "hello world");
     }
 
@@ -5551,35 +5551,35 @@ mod test_cache {
         let res = send_vary_req(url, vary_field, "image/png").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_a_miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_a_miss_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         let res = send_vary_req(url, vary_field, "image/png").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_hit_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "hit");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
-        assert_eq!(cache_a_miss_epoch, cache_hit_epoch);
+        assert_eq!(cache_a_miss_origin_request, cache_hit_origin_request);
 
         let res = send_vary_req(url, vary_field, "image/jpeg").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_b_miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_b_miss_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         let res = send_vary_req(url, vary_field, "image/jpeg").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_hit_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "hit");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
-        assert_eq!(cache_b_miss_epoch, cache_hit_epoch);
-        assert!(cache_a_miss_epoch != cache_b_miss_epoch);
+        assert_eq!(cache_b_miss_origin_request, cache_hit_origin_request);
+        assert_ne!(cache_a_miss_origin_request, cache_b_miss_origin_request);
     }
 
     #[tokio::test]
@@ -5637,7 +5637,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch1 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let origin_request1 = headers["x-origin-request-id"].clone();
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Identical request should yield a HIT.
@@ -5653,10 +5653,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Hit when changing a header we don't vary on.
@@ -5672,10 +5669,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Get a secondary variant by changing Accept.
@@ -5691,8 +5685,8 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch2 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
-        assert_ne!(epoch1, epoch2);
+        let origin_request2 = headers["x-origin-request-id"].clone();
+        assert_ne!(origin_request1, origin_request2);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Cache hit on secondary variant.
@@ -5708,10 +5702,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch2,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request2, headers["x-origin-request-id"]);
 
         // Cache hit on primary variant.
         let res = send_vary_req_with_headers(
@@ -5726,10 +5717,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
     }
 
     #[tokio::test]
@@ -5753,7 +5741,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch1 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let origin_request1 = headers["x-origin-request-id"].clone();
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Identical request should yield a HIT.
@@ -5770,10 +5758,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Get a secondary variant by changing Accept.
@@ -5790,8 +5775,8 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch2 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
-        assert_ne!(epoch1, epoch2);
+        let origin_request2 = headers["x-origin-request-id"].clone();
+        assert_ne!(origin_request1, origin_request2);
         assert_eq!(res.text().await.unwrap(), "hello world");
     }
 
@@ -6019,7 +6004,7 @@ mod test_cache {
         let res = send_max_file_size_req(url, 1, Some((1, 4))).await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let epoch1 = headers["x-epoch"].clone();
+        let origin_request1 = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "no-cache");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
@@ -6027,10 +6012,11 @@ mod test_cache {
         let res = send_max_file_size_req(url, 1, Some((1, 4))).await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let epoch2 = headers["x-epoch"].clone();
+        let origin_request2 = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "no-cache");
         assert_eq!(res.text().await.unwrap(), "hello world");
-        assert!(epoch1 != epoch2);
+        // Back-to-back origin fetches can share an x-epoch, so compare request IDs.
+        assert_ne!(origin_request1, origin_request2);
     }
 
     #[tokio::test]
