@@ -886,6 +886,16 @@ impl Hash for HttpPeer {
         self.options.second_keyshare.hash(state);
         // fixed on the TLS stream when the connection is made
         self.options.tls_write_coalescing.hash(state);
+        // Peers share connections, and the HTTP/1.1 preference the connector learns, only within
+        // one ALPN class:
+        // - HTTP: the minimum HTTP version the ALPN allows. H1 and H2H1 are both 1, so a peer that
+        //   allows HTTP/1.1 keeps its hash when it is switched to HTTP/1.1 only. HTTP/2-only (2,
+        //   e.g. gRPC) is a class of its own.
+        // - Custom: the protocol itself, so different custom protocols do not share connections.
+        match &self.options.alpn {
+            ALPN::Custom(custom) => (0u8, custom).hash(state),
+            alpn => (1u8, alpn.get_min_http_version()).hash(state),
+        }
     }
 }
 
@@ -1015,6 +1025,50 @@ mod tests {
         let mut coalescing = peer.clone();
         coalescing.options.tls_write_coalescing = true;
         assert_ne!(peer.reuse_hash(), coalescing.reuse_hash());
+    }
+
+    /// An HTTP/2-only peer must not share connections with a peer that allows HTTP/1.1.
+    #[test]
+    fn h2_only_peers_do_not_share_connections_with_peers_that_allow_h1() {
+        let mut h2_or_h1 = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
+        h2_or_h1.options.set_http_version(2, 1);
+        let mut h2_only = h2_or_h1.clone();
+        h2_only.options.set_http_version(2, 2);
+
+        assert_ne!(h2_or_h1.reuse_hash(), h2_only.reuse_hash());
+    }
+
+    /// Switching a peer that allows HTTP/2 and HTTP/1.1 to HTTP/1.1 only, as a retry after an
+    /// HTTP/2 downgrade does, keeps its reuse hash, so the retry still finds its HTTP/1.1
+    /// connections and its learned preference.
+    #[test]
+    fn switching_a_peer_from_h2h1_to_h1_keeps_its_reuse_hash() {
+        let mut peer = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
+        peer.options.set_http_version(2, 1);
+        let h2_or_h1_hash = peer.reuse_hash();
+        peer.options.set_http_version(1, 1);
+
+        assert_eq!(peer.reuse_hash(), h2_or_h1_hash);
+    }
+
+    /// Peers with different custom ALPN protocols, or with a custom protocol and an HTTP one, do
+    /// not share connections.
+    #[test]
+    fn peers_with_different_custom_alpns_do_not_share_connections() {
+        use crate::protocols::tls::CustomALPN;
+
+        let mut custom_a = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
+        custom_a.options.alpn = ALPN::Custom(CustomALPN::new(b"proto-a".to_vec()));
+        let mut custom_b = custom_a.clone();
+        custom_b.options.alpn = ALPN::Custom(CustomALPN::new(b"proto-b".to_vec()));
+        let mut same_as_a = custom_a.clone();
+        same_as_a.options.alpn = ALPN::Custom(CustomALPN::new(b"proto-a".to_vec()));
+        let mut h1_only = custom_a.clone();
+        h1_only.options.set_http_version(1, 1);
+
+        assert_ne!(custom_a.reuse_hash(), custom_b.reuse_hash());
+        assert_eq!(custom_a.reuse_hash(), same_as_a.reuse_hash());
+        assert_ne!(custom_a.reuse_hash(), h1_only.reuse_hash());
     }
 
     #[test]
