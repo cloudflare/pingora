@@ -497,7 +497,8 @@ impl<T, const N: usize> Lru<T, N> {
     /// [`Self::evict_shard`].
     fn evict_shard_at(&self, shard: usize) -> Option<(T, usize)> {
         assert!(shard < N);
-        let evicted = self.units[shard].write().evict();
+        let mut unit = self.units[shard].write();
+        let evicted = unit.evict();
         if let Some((_, weight)) = evicted.as_ref() {
             self.weight.fetch_sub(*weight, Ordering::Relaxed);
             self.decr_count(shard);
@@ -594,7 +595,8 @@ impl<T, const N: usize> Lru<T, N> {
     /// Remove the given asset.
     pub fn remove(&self, key: u64) -> Option<(T, usize)> {
         let shard = get_shard(key, N);
-        let removed = self.units[shard].write().remove(key);
+        let mut unit = self.units[shard].write();
+        let removed = unit.remove(key);
         if let Some((_, weight)) = removed.as_ref() {
             self.weight.fetch_sub(*weight, Ordering::Relaxed);
             self.decr_count(shard);
@@ -699,7 +701,8 @@ impl<T, const N: usize> Lru<T, N> {
     /// Useful to recreate an LRU in most-to-least order
     pub fn insert_tail(&self, key: u64, data: T, weight: usize) -> bool {
         let shard = get_shard(key, N);
-        if self.units[shard].write().insert_tail(key, data, weight) {
+        let mut unit = self.units[shard].write();
+        if unit.insert_tail(key, data, weight) {
             self.weight.fetch_add(weight, Ordering::Relaxed);
             self.incr_count(shard);
             true
@@ -2249,6 +2252,75 @@ mod test_lru {
 
         // out-of-bounds returns None
         assert!(lru.peek_lru(999).is_none());
+    }
+
+    /// Stores `true` in the flag when dropped.
+    struct SetOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Run `round` for keys `0..ROUNDS` on one thread while another takes the
+    /// only shard's write lock again and again, and return how often the lock
+    /// holder saw a count that differs from what the shard holds.
+    ///
+    /// The observer blocks on the lock, so the round's unlock has to wake it,
+    /// and a count updated after that unlock is still pending when the
+    /// observer looks. The window is narrow: in a debug build, 20,000 rounds
+    /// missed a reverted fix in up to half the runs.
+    fn count_mismatches_under_lock(round: impl Fn(&Lru<u64, 1>, u64) + Sync) -> usize {
+        const ROUNDS: u64 = 200_000;
+        let lru = Lru::<u64, 1>::with_capacity(usize::MAX, 16);
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                // Set `done` even if a round panics, so the observer stops and
+                // the scope passes the panic on instead of spinning forever.
+                let _done = SetOnDrop(&done);
+                for key in 0..ROUNDS {
+                    round(&lru, key);
+                }
+            });
+            let mut mismatches = 0;
+            while !done.load(Ordering::Acquire) {
+                let unit = lru.units[0].write();
+                let held = (unit.lookup_table.len(), unit.used_weight);
+                if (lru.shard_len(0), lru.len(), lru.weight()) != (held.0, held.0, held.1) {
+                    mismatches += 1;
+                }
+            }
+            mismatches
+        })
+    }
+
+    #[test]
+    fn insert_tail_counts_under_the_shard_lock() {
+        let mismatches = count_mismatches_under_lock(|lru, key| {
+            assert!(lru.insert_tail(key, key, 1));
+            assert!(lru.remove_if(key, |_| true).is_some());
+        });
+        assert_eq!(mismatches, 0);
+    }
+
+    #[test]
+    fn remove_counts_under_the_shard_lock() {
+        let mismatches = count_mismatches_under_lock(|lru, key| {
+            lru.admit(key, key, 1);
+            assert!(lru.remove(key).is_some());
+        });
+        assert_eq!(mismatches, 0);
+    }
+
+    #[test]
+    fn evict_shard_counts_under_the_shard_lock() {
+        let mismatches = count_mismatches_under_lock(|lru, key| {
+            lru.admit(key, key, 1);
+            assert!(lru.evict_shard(key).is_some());
+        });
+        assert_eq!(mismatches, 0);
     }
 }
 
