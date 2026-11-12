@@ -411,6 +411,11 @@ impl TransportConnector {
     }
 
     /// Tell the connector to always send h1 for ALPN for the given peer in the future.
+    ///
+    /// The preference applies to every peer with the same [`Peer::reuse_hash`]. An
+    /// [`HttpPeer`](crate::upstreams::peer::HttpPeer) whose ALPN allows a different minimum HTTP
+    /// version has a different reuse hash, so it keeps its own preference: preferring h1 for a
+    /// peer that allows HTTP/1.1 leaves an HTTP/2-only peer on HTTP/2.
     pub fn prefer_h1(&self, peer: &impl Peer) {
         self.preferred_http_version.add(peer, 1);
     }
@@ -1174,5 +1179,23 @@ mod tests {
             1,
             "unexpected_data_connection_count should have incremented"
         );
+    }
+
+    #[test]
+    fn test_preferred_http_version_does_not_apply_to_h2_only_peer() {
+        use crate::upstreams::peer::HttpPeer;
+
+        let mut h2_or_h1 = HttpPeer::new(("127.0.0.1", 443), true, "example.com".into()).unwrap();
+        h2_or_h1.options.set_http_version(2, 1);
+        let mut h2_only = h2_or_h1.clone();
+        h2_only.options.set_http_version(2, 2);
+
+        let preferred = PreferredHttpVersion::new();
+        preferred.add(&h2_or_h1, 1);
+        assert_eq!(preferred.get(&h2_or_h1), Some(ALPN::H1));
+        assert_eq!(preferred.get(&h2_only), None);
+
+        preferred.add(&h2_only, 1);
+        assert_eq!(preferred.get(&h2_only), Some(ALPN::H1));
     }
 }
