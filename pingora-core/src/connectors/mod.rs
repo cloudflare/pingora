@@ -34,7 +34,7 @@ use crate::offload::OffloadRuntime;
 use admission::Admission;
 pub use admission::{
     AdmissionCallback, AdmissionEvent, ConnectAdmission, DialOutcome, ServedFrom, SharedAdmission,
-    TripCause, CONNECT_ADMISSION_ABANDONED, CONNECT_ADMISSION_OVERFLOW,
+    TripCause, CONNECT_ADMISSION_OVERFLOW,
 };
 pub use l4::Connect as L4Connect;
 use l4::{connect as l4_connect, BindTo};
@@ -364,8 +364,6 @@ impl TransportConnector {
         &self,
         peer: &P,
     ) -> Result<(Stream, bool)> {
-        // The same steps as `get_stream_or_abandon`: calling it would make every connect future
-        // larger.
         let reused_stream = self.reused_stream(peer).await;
         if let Some(s) = reused_stream {
             return Ok((s, true));
@@ -378,35 +376,7 @@ impl TransportConnector {
                 let s = self.new_stream(peer).await?;
                 Ok((s, false))
             }
-            Some(adm) => self.admission.wait(peer, adm, &mut || false).await,
-        }
-    }
-
-    /// Like [`Self::get_stream`], but a request that waits under [admission] calls `client_gone`
-    /// each time it gets a connection, and again once the idle watch has let go of a pooled one.
-    /// If it returns true, the client the request serves has gone: the request passes the
-    /// connection on, to the next waiter or the idle pool, and fails with
-    /// [`CONNECT_ADMISSION_ABANDONED`].
-    ///
-    /// `client_gone` must not block. It is not called for peers without admission.
-    pub async fn get_stream_or_abandon<P: Peer + Send + Sync + 'static>(
-        &self,
-        peer: &P,
-        client_gone: &mut (dyn FnMut() -> bool + Send),
-    ) -> Result<(Stream, bool)> {
-        let reused_stream = self.reused_stream(peer).await;
-        if let Some(s) = reused_stream {
-            return Ok((s, true));
-        }
-        match peer
-            .get_peer_options()
-            .and_then(|o| o.connect_admission.as_ref())
-        {
-            None => {
-                let s = self.new_stream(peer).await?;
-                Ok((s, false))
-            }
-            Some(adm) => self.admission.wait(peer, adm, client_gone).await,
+            Some(adm) => self.admission.wait(peer, adm).await,
         }
     }
 

@@ -581,9 +581,9 @@ pub struct PeerOptions {
     /// with and without it share pooled connections, and a released connection goes to any
     /// waiter for the same `reuse_hash`.
     ///
-    /// A waiting request notices that its client has gone only through the check passed to
-    /// [`get_stream_or_abandon`](crate::connectors::TransportConnector::get_stream_or_abandon); see
-    /// the module docs.
+    /// A waiting request stops waiting for a client that has gone only when its caller drops
+    /// it, as pingora-proxy does for HTTP/1-only peers when the request has no cache fill to
+    /// complete; see the module docs.
     ///
     /// **Note:** This field is unstable and may be removed or changed in future versions.
     pub connect_admission: Option<ConnectAdmission>,

@@ -28,6 +28,23 @@ pub mod custom;
 pub mod v1;
 pub mod v2;
 
+/// Whether [`Connector::get_http_session`] can wait for a connection to `peer` under [connection
+/// admission](crate::connectors::admission): the peer sets
+/// [`PeerOptions::connect_admission`](crate::upstreams::peer::PeerOptions::connect_admission),
+/// allows only HTTP/1 and does not use a custom ALPN.
+///
+/// Such a connect can be dropped, for example once the client it serves has gone: the dials run
+/// in their own tasks, and a dropped waiter passes on any connection handed to it. Only a pooled
+/// connection that it was taking from the idle pool before it queued is closed. Dropping a connect
+/// without admission can close a connection in the middle of its handshake.
+pub fn admission_applies<P: Peer>(peer: &P) -> bool {
+    peer.get_peer_options().is_some_and(|o| {
+        o.connect_admission.is_some()
+            && !matches!(o.alpn, ALPN::Custom(_))
+            && o.alpn.get_max_http_version() == 1
+    })
+}
+
 pub struct Connector<C = ()>
 where
     C: custom::Connector,
@@ -186,6 +203,25 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::sleep;
+
+    #[test]
+    fn admission_applies_only_to_http1_only_peers() {
+        use crate::connectors::admission::ConnectAdmission;
+        let peer_with = |alpn: ALPN, admission: bool| {
+            let mut peer = HttpPeer::new(("127.0.0.1", 80), false, String::new()).unwrap();
+            peer.options.alpn = alpn;
+            if admission {
+                peer.options.connect_admission = Some(ConnectAdmission::default());
+            }
+            peer
+        };
+        assert!(admission_applies(&peer_with(ALPN::H1, true)));
+        assert!(!admission_applies(&peer_with(ALPN::H1, false)));
+        assert!(!admission_applies(&peer_with(ALPN::H2, true)));
+        assert!(!admission_applies(&peer_with(ALPN::H2H1, true)));
+        let custom = ALPN::Custom(CustomALPN::new(b"custom".to_vec()));
+        assert!(!admission_applies(&peer_with(custom, true)));
+    }
 
     async fn get_http(http: &mut Http1Session, expected_status: u16) {
         let mut req = Box::new(RequestHeader::build("GET", b"/", None).unwrap());

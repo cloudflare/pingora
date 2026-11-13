@@ -8,7 +8,8 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::ext::TcpKeepalive;
-use crate::protocols::TransportState;
+use crate::protocols::{wait_for_state_change, TransportState, TransportWait};
+use futures::future::BoxFuture;
 
 /// A limited set of socket options that can be set on a [`VirtualSocket`].
 #[non_exhaustive]
@@ -27,6 +28,18 @@ pub trait VirtualSocket: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::fmt
     /// tell.
     fn get_transport_state(&self) -> Option<TransportState> {
         None
+    }
+
+    /// Waits until the peer side shows the change that `wait` names, as
+    /// [`GetTransportState::wait_transport_state`] describes, with the same default: it asks
+    /// [`Self::get_transport_state`] once and waits forever unless that already shows the
+    /// change, or returns `None`. A socket that overrides [`Self::get_transport_state`] should
+    /// override this too. Otherwise a wait that starts while the peer is there, such as the one
+    /// under connection admission, does not see the peer leave.
+    ///
+    /// [`GetTransportState::wait_transport_state`]: crate::protocols::GetTransportState::wait_transport_state
+    fn wait_transport_state(&self, wait: TransportWait) -> BoxFuture<'_, Option<TransportState>> {
+        wait_for_state_change(self.get_transport_state(), wait)
     }
 }
 
@@ -49,6 +62,14 @@ impl VirtualSocketStream {
     #[inline]
     pub fn get_transport_state(&self) -> Option<TransportState> {
         self.socket.get_transport_state()
+    }
+
+    #[inline]
+    pub fn wait_transport_state(
+        &self,
+        wait: TransportWait,
+    ) -> BoxFuture<'_, Option<TransportState>> {
+        self.socket.wait_transport_state(wait)
     }
 }
 
