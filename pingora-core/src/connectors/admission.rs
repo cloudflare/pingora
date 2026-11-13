@@ -60,15 +60,14 @@
 //! with [`ConnectTimedout`], like a connect timeout without admission.
 //!
 //! Admission cannot see that the client a request serves has gone. Connections go to the oldest
-//! waiters first, and those are the most likely to have lost their client. So a request that waits
-//! through [`TransportConnector::get_stream_or_abandon`] calls the caller's check each time it is
-//! handed a connection. If the check says its client has gone, the request passes a usable
-//! connection on, to the next waiter or the idle pool, and fails with
-//! [`CONNECT_ADMISSION_ABANDONED`]. Otherwise a server that slows down spends the connections it
-//! has on requests nobody waits for, and can serve fewer requests than if every request dialed.
-//! Until it is handed a connection, a waiter whose client has gone still counts toward the scope's
-//! waiters and its group's dials. A waiter that is dropped leaves the queue at once and passes on
-//! anything handed to it.
+//! waiters first, and those are the most likely to have lost their client, so a caller should
+//! drop a waiting request once its client has gone. Otherwise a server that slows down spends the
+//! connections it has on requests nobody waits for, and can serve fewer requests than if every
+//! request dialed. Dropping is safe: a waiter that is dropped leaves the queue at once and passes
+//! on anything handed to it, to the next waiter or the idle pool, and the dials run in their own
+//! tasks, so they go on for the other waiters. For a request that has no cache fill to complete,
+//! pingora-proxy drops the connect to an admitted HTTP/1-only peer once the downstream session's
+//! `wait_downstream_gone` finds the client gone.
 //!
 //! When a dial finishes:
 //!
@@ -105,8 +104,8 @@
 //! waiters, no dials, no pause, no down time and no trip waiting for a probe or to be forgotten.
 //!
 //! Each request that queues reports [`AdmissionEvent::Queued`] and then exactly one of
-//! [`AdmissionEvent::Served`], [`AdmissionEvent::WaitTimedOut`], [`AdmissionEvent::WaitFailed`],
-//! [`AdmissionEvent::WaitAbandoned`] and [`AdmissionEvent::WaitCancelled`]. A request that fails
+//! [`AdmissionEvent::Served`], [`AdmissionEvent::WaitTimedOut`], [`AdmissionEvent::WaitFailed`]
+//! and [`AdmissionEvent::WaitCancelled`]. A request that fails
 //! without queueing reports [`AdmissionEvent::Overflow`] or [`AdmissionEvent::RejectedWhileDown`]
 //! instead. A dial reports its events before the waiters it fails report theirs; otherwise
 //! events from different requests and dials come in no guaranteed order.
@@ -122,8 +121,7 @@
 //! shutdown is given back, but a waiting request on another runtime then waits for the next
 //! request, dial or its deadline.
 //!
-//! Admission applies to [`TransportConnector::get_stream`] and
-//! [`TransportConnector::get_stream_or_abandon`], the path HTTP/1 sessions use;
+//! Admission applies to [`TransportConnector::get_stream`], the path HTTP/1 sessions use;
 //! [`TransportConnector::new_stream`] and the HTTP/2 connector always dial.
 //!
 //! [`PeerOptions::connect_admission`]: crate::upstreams::peer::PeerOptions::connect_admission
@@ -131,7 +129,6 @@
 //! [`Peer::reuse_hash`]: crate::upstreams::peer::Peer::reuse_hash
 //! [`TransportConnector::get_stream`]: super::TransportConnector::get_stream
 //! [`TransportConnector::new_stream`]: super::TransportConnector::new_stream
-//! [`TransportConnector::get_stream_or_abandon`]: super::TransportConnector::get_stream_or_abandon
 
 use super::{
     admission_dial, l4, l4::BindTo, pool_put, pool_stream, stream_matches_peer, take_pooled, tls,
@@ -272,15 +269,6 @@ impl Default for ConnectAdmission {
 /// picks the connect failures to retry by error type does not match it unless it lists it.
 pub const CONNECT_ADMISSION_OVERFLOW: ErrorType = ErrorType::Custom("ConnectAdmissionOverflow");
 
-/// The error type of a waiting request that got a connection after its client had gone, as the
-/// check passed to [`TransportConnector::get_stream_or_abandon`] reported.
-///
-/// A usable connection the request got went on to the next waiter or the idle pool. The
-/// error is not retryable, since nobody waits for the response.
-///
-/// [`TransportConnector::get_stream_or_abandon`]: super::TransportConnector::get_stream_or_abandon
-pub const CONNECT_ADMISSION_ABANDONED: ErrorType = ErrorType::Custom("ConnectAdmissionAbandoned");
-
 /// Where a waiting request's connection came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -338,8 +326,8 @@ pub enum TripCause {
 
 /// Events reported to an [`AdmissionCallback`]. Only peers with admission on report them.
 ///
-/// Each `Queued` is followed by exactly one of `Served`, `WaitTimedOut`, `WaitFailed`,
-/// `WaitAbandoned` and `WaitCancelled`.
+/// Each `Queued` is followed by exactly one of `Served`, `WaitTimedOut`, `WaitFailed` and
+/// `WaitCancelled`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AdmissionEvent {
@@ -363,15 +351,9 @@ pub enum AdmissionEvent {
         /// How long the request waited.
         waited: Duration,
     },
-    /// A waiting request was dropped, for example because its caller gave up, before it got a
-    /// connection.
+    /// A waiting request was dropped, for example because its caller gave up or its client left,
+    /// before it got a connection.
     WaitCancelled {
-        /// How long the request waited.
-        waited: Duration,
-    },
-    /// A waiting request got a connection after its client had gone, and stopped waiting. A
-    /// usable connection went on to the next waiter or the idle pool.
-    WaitAbandoned {
         /// How long the request waited.
         waited: Duration,
     },
@@ -1563,23 +1545,17 @@ impl Admission {
         });
     }
 
-    /// Takes the stream out of `pooled` for a waiting request, like [`take_pooled`], unless the
-    /// request's client has gone, before the take or after it, or `deadline` passes first. A
-    /// request that does not take the connection, or is dropped meanwhile, passes it on rather
-    /// than closing it.
+    /// Takes the stream out of `pooled` for a waiting request, like [`take_pooled`], unless
+    /// `deadline` passes first. A request that does not take the connection, or is dropped
+    /// meanwhile, passes it on rather than closing it.
     async fn take_for<P: Peer + Send + Sync>(
         self: &Arc<Self>,
         runtime: &Handle,
         pooled: PooledStream,
         peer: &P,
         deadline: Option<Instant>,
-        client_gone: &mut (dyn FnMut() -> bool + Send),
     ) -> Took {
         let key = peer.reuse_hash();
-        if client_gone() {
-            self.pass_on(runtime, key, pooled, peer.idle_timeout());
-            return Took::Abandoned;
-        }
         let mut taking = Taking {
             admission: self,
             runtime,
@@ -1603,12 +1579,6 @@ impl Admission {
         let Some(stream) = stream else {
             return Took::Unusable;
         };
-        // The idle watch lets go of the connection asynchronously, and the client may have gone
-        // meanwhile.
-        if client_gone() {
-            self.release(runtime, key, stream, peer.idle_timeout());
-            return Took::Abandoned;
-        }
         Took::Stream(stream)
     }
 
@@ -1697,18 +1667,14 @@ impl Admission {
         true
     }
 
-    /// Waits for a connection to `peer` after the idle pool had none. Asks `client_gone` before
-    /// it takes a connection it was handed or found in the pool, again once the idle watch has
-    /// let go of a pooled one, and before it queues again after one turned out unusable; it stops
-    /// waiting if the client has gone, passing on any connection it holds. The deadline also
-    /// bounds the wait for an idle watch to let go.
+    /// Waits for a connection to `peer` after the idle pool had none. The deadline also bounds
+    /// the wait for an idle watch to let go.
     ///
     /// Returns the stream and whether it was used before.
     pub(super) async fn wait<P: Peer + Send + Sync + 'static>(
         self: &Arc<Self>,
         peer: &P,
         adm: &ConnectAdmission,
-        client_gone: &mut (dyn FnMut() -> bool + Send),
     ) -> Result<(Stream, bool)> {
         let since = Instant::now();
         let key = peer.reuse_hash();
@@ -1741,14 +1707,8 @@ impl Admission {
             )
         };
         loop {
-            // Queueing again after a connection it was handed turned out unusable.
-            if let Some(announced) = announced.as_mut() {
-                if client_gone() {
-                    let waited = since.elapsed();
-                    announced.finish(AdmissionEvent::WaitAbandoned { waited });
-                    return Err(abandoned(peer));
-                }
-            }
+            // A request that queues again after a connection it was handed turned out unusable
+            // is not held to the waiter bound.
             let bounded = announced.is_none();
             let registered = self.register(key, adm, id, bounded, &dialer, peer.idle_timeout());
             let (pooled, from) = match registered {
@@ -1800,19 +1760,6 @@ impl Admission {
                             if from == ServedFrom::Released && !stream_matches_peer(&stream, peer) {
                                 continue;
                             }
-                            if client_gone() {
-                                let shards = self.waiting_shards(key, Ordering::Relaxed);
-                                self.hand_off(
-                                    &runtime,
-                                    key,
-                                    stream,
-                                    from,
-                                    peer.idle_timeout(),
-                                    shards,
-                                );
-                                announced.finish(AdmissionEvent::WaitAbandoned { waited });
-                                return Err(abandoned(peer));
-                            }
                             announced.finish(AdmissionEvent::Served { from, waited });
                             return Ok((stream, from != ServedFrom::Dialed));
                         }
@@ -1824,9 +1771,7 @@ impl Admission {
                     }
                 }
             };
-            let took = self
-                .take_for(&runtime, pooled, peer, deadline, client_gone)
-                .await;
+            let took = self.take_for(&runtime, pooled, peer, deadline).await;
             let waited = since.elapsed();
             let (event, error) = match took {
                 Took::Stream(stream) => {
@@ -1843,7 +1788,6 @@ impl Admission {
                 Took::Unusable | Took::Late => {
                     (AdmissionEvent::WaitTimedOut { waited }, timed_out())
                 }
-                Took::Abandoned => (AdmissionEvent::WaitAbandoned { waited }, abandoned(peer)),
             };
             announced
                 .get_or_insert_with(|| Announced::new(self, since))
@@ -2187,14 +2131,6 @@ impl Drop for Announced<'_> {
     }
 }
 
-/// The error of a waiting request whose client had gone when it was handed a connection.
-fn abandoned<P: Peer>(peer: &P) -> Box<Error> {
-    Error::explain(
-        CONNECT_ADMISSION_ABANDONED,
-        format!("the client left while its request waited for a connection to {peer}"),
-    )
-}
-
 /// A pooled connection that a request is taking. Dropping it armed, when the request is dropped
 /// or reaches its deadline while it waits for the idle watch to let go, passes the connection on.
 struct Taking<'a> {
@@ -2222,8 +2158,6 @@ enum Took {
     Unusable,
     /// The deadline passed while the idle watch held the connection, which was passed on.
     Late,
-    /// The client had gone, and the connection was passed on.
-    Abandoned,
 }
 
 /// A queued waiter. Dropping it while queued, when the request is cancelled, leaves the queue and
@@ -3451,195 +3385,6 @@ mod tests {
         dialer.gate.add_permits(1);
     }
 
-    /// Starts a request whose client has left once `gone` is set, and waits until it is queued.
-    async fn enqueue_with_client(
-        connector: &Arc<TransportConnector>,
-        peer: &BasicPeer,
-        gone: &Arc<AtomicBool>,
-    ) -> Acquired {
-        let gone = gone.clone();
-        enqueue_with_check(connector, peer, move || gone.load(Ordering::Relaxed)).await
-    }
-
-    /// Starts a request that asks `client_gone` about its client, and waits until it is queued.
-    async fn enqueue_with_check(
-        connector: &Arc<TransportConnector>,
-        peer: &BasicPeer,
-        mut client_gone: impl FnMut() -> bool + Send + 'static,
-    ) -> Acquired {
-        let key = peer.reuse_hash();
-        let before = connector.admission.queued(key);
-        let (connector2, peer) = (connector.clone(), peer.clone());
-        let task = tokio::spawn(async move {
-            connector2
-                .get_stream_or_abandon(&peer, &mut client_gone)
-                .await
-        });
-        until("request queued", || {
-            connector.admission.queued(key) == before + 1
-        })
-        .await;
-        task
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn waiter_whose_client_left_does_not_queue_again() {
-        let addr = upstream().await;
-        let plain_dialer = ScriptedDialer::new([]);
-        let plain = peer(addr, &plain_dialer, None);
-        let other = peer(upstream().await, &plain_dialer, None);
-        let dialer = ScriptedDialer::new([Step::Gated]);
-        let (connector, events) = connector(None);
-        let peer = peer(addr, &dialer, Some(admission(1)));
-        let key = peer.reuse_hash();
-
-        // Pooled under this peer's key, a connection to another address is unusable for it.
-        let wrong = connector.new_stream(&other).await.unwrap();
-        let usable = connector.new_stream(&plain).await.unwrap();
-        // The client is there when the waiter is handed the unusable connection, and gone right
-        // after.
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counted = calls.clone();
-        let a = enqueue_with_check(&connector, &peer, move || {
-            counted.fetch_add(1, Ordering::Relaxed) > 0
-        })
-        .await;
-        pool_stream(
-            &connector.connection_pool,
-            &Handle::current(),
-            wrong,
-            key,
-            None,
-            &None,
-        );
-        connector
-            .admission
-            .after_pooled(&Handle::current(), key, None, None);
-        // Found in the pool if the waiter queues again.
-        pool_stream(
-            &connector.connection_pool,
-            &Handle::current(),
-            usable,
-            key,
-            None,
-            &None,
-        );
-        let e = a.await.unwrap().unwrap_err();
-        assert_eq!(e.etype(), &CONNECT_ADMISSION_ABANDONED);
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            count(&events, |e| matches!(
-                e,
-                AdmissionEvent::WaitAbandoned { .. }
-            )),
-            1
-        );
-        // The usable connection is left for the next request.
-        let (_s, reused) = connector.get_stream(&plain).await.unwrap();
-        assert!(reused);
-        dialer.gate.add_permits(1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn released_connection_skips_a_waiter_whose_client_left() {
-        let addr = upstream().await;
-        let plain_dialer = ScriptedDialer::new([]);
-        let dialer = ScriptedDialer::new([Step::Gated]);
-        let (connector, events) = connector(None);
-        let plain = peer(addr, &plain_dialer, None);
-        let peer = peer(addr, &dialer, Some(admission(1)));
-        let key = peer.reuse_hash();
-        let gone = Arc::new(AtomicBool::new(false));
-
-        let held = connector.new_stream(&plain).await.unwrap();
-        let a = enqueue_with_client(&connector, &peer, &gone).await;
-        let b = enqueue(&connector, &peer).await;
-        gone.store(true, Ordering::Relaxed);
-        connector.release_stream(held, key, None);
-        let e = a.await.unwrap().unwrap_err();
-        assert_eq!(e.etype(), &CONNECT_ADMISSION_ABANDONED);
-        assert!(!e.retry());
-        let (_s, reused) = b.await.unwrap().unwrap();
-        assert!(reused);
-        assert_eq!(dialer.started(), 1);
-        assert_eq!(
-            count(&events, |e| matches!(
-                e,
-                AdmissionEvent::WaitAbandoned { .. }
-            )),
-            1
-        );
-        assert_eq!(
-            count(&events, |e| matches!(e, AdmissionEvent::Served { .. })),
-            1
-        );
-        dialer.gate.add_permits(1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dialed_connection_skips_a_waiter_whose_client_left() {
-        let addr = upstream().await;
-        let dialer = ScriptedDialer::new([Step::Gated]);
-        let (connector, events) = connector(None);
-        let peer = peer(addr, &dialer, Some(admission(1)));
-        let key = peer.reuse_hash();
-        let gone = Arc::new(AtomicBool::new(false));
-
-        let a = enqueue_with_client(&connector, &peer, &gone).await;
-        let b = enqueue(&connector, &peer).await;
-        assert_eq!(dialer.started(), 1);
-        gone.store(true, Ordering::Relaxed);
-        dialer.gate.add_permits(1);
-        let e = a.await.unwrap().unwrap_err();
-        assert_eq!(e.etype(), &CONNECT_ADMISSION_ABANDONED);
-        let (_s, reused) = b.await.unwrap().unwrap();
-        assert!(!reused);
-        // The dial handed its connection to A, which left B with no dial, so B got one too.
-        assert_eq!(dialer.started(), 2);
-        assert_eq!(connector.admission.queued(key), 0);
-        assert_eq!(
-            count(&events, |e| matches!(
-                e,
-                AdmissionEvent::WaitAbandoned { .. }
-            )),
-            1
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn pooled_connection_skips_a_waiter_whose_client_left() {
-        let addr = upstream().await;
-        let plain_dialer = ScriptedDialer::new([]);
-        let dialer = ScriptedDialer::new([Step::Gated]);
-        let (connector, _events) = connector(None);
-        let plain = peer(addr, &plain_dialer, None);
-        let peer = peer(addr, &dialer, Some(admission(1)));
-        let key = peer.reuse_hash();
-        let gone = Arc::new(AtomicBool::new(false));
-
-        let stream = connector.new_stream(&plain).await.unwrap();
-        let a = enqueue_with_client(&connector, &peer, &gone).await;
-        let b = enqueue(&connector, &peer).await;
-        gone.store(true, Ordering::Relaxed);
-        // A release that read no waiters before they queued puts the stream in the pool.
-        pool_stream(
-            &connector.connection_pool,
-            &Handle::current(),
-            stream,
-            key,
-            None,
-            &None,
-        );
-        connector
-            .admission
-            .after_pooled(&Handle::current(), key, None, None);
-        let e = a.await.unwrap().unwrap_err();
-        assert_eq!(e.etype(), &CONNECT_ADMISSION_ABANDONED);
-        let (_s, reused) = b.await.unwrap().unwrap();
-        assert!(reused);
-        dialer.gate.add_permits(1);
-    }
-
     /// A connection in the pool whose idle watch never runs, as on a runtime nothing drives,
     /// and so never lets go of it.
     async fn held_in_pool(
@@ -3656,10 +3401,9 @@ mod tests {
     async fn wait_past_the_pool(
         connector: &Arc<TransportConnector>,
         peer: &BasicPeer,
-        client_gone: &mut (dyn FnMut() -> bool + Send),
     ) -> Result<(Stream, bool)> {
         let adm = peer.options.connect_admission.clone().unwrap();
-        let wait = connector.admission.wait(peer, &adm, client_gone);
+        let wait = connector.admission.wait(peer, &adm);
         time::timeout(Duration::from_secs(10), wait)
             .await
             .expect("the request ends by its deadline")
@@ -3675,9 +3419,7 @@ mod tests {
         let key = peer.reuse_hash();
 
         let watch = held_in_pool(&connector, &plain, key).await;
-        let e = wait_past_the_pool(&connector, &peer, &mut || false)
-            .await
-            .unwrap_err();
+        let e = wait_past_the_pool(&connector, &peer).await.unwrap_err();
         assert_eq!(e.etype(), &ConnectTimedout);
         assert_eq!(
             count(&events, |e| matches!(
@@ -3728,76 +3470,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_request_whose_client_left_skips_a_pooled_connection_without_waiting_for_it() {
-        let addr = upstream().await;
-        let (connector, events) = connector(None);
-        let plain = peer(addr, &ScriptedDialer::new([]), None);
-        let peer = peer(addr, &ScriptedDialer::new([Step::Hang]), Some(admission(1)));
-        let key = peer.reuse_hash();
-
-        // Pooled after the request's first lookup missed. The request does not wait for the idle
-        // watch to let go of a connection it will not take.
-        let watch = held_in_pool(&connector, &plain, key).await;
-        let e = wait_past_the_pool(&connector, &peer, &mut || true)
-            .await
-            .unwrap_err();
-        assert_eq!(e.etype(), &CONNECT_ADMISSION_ABANDONED);
-        assert_eq!(
-            count(&events, |e| matches!(
-                e,
-                AdmissionEvent::WaitAbandoned { .. }
-            )),
-            1
-        );
-        assert_eq!(
-            count(&events, |e| matches!(e, AdmissionEvent::Served { .. })),
-            0
-        );
-        drop(watch);
-        let (_s, reused) = connector.get_stream(&peer).await.unwrap();
-        assert!(reused);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_request_whose_client_leaves_while_the_idle_watch_holds_its_connection_skips_it() {
-        let addr = upstream().await;
-        let (connector, events) = connector(None);
-        let plain = peer(addr, &ScriptedDialer::new([]), None);
-        let peer = peer(addr, &ScriptedDialer::new([Step::Hang]), Some(admission(1)));
-        let key = peer.reuse_hash();
-        let gone = Arc::new(AtomicBool::new(false));
-
-        let watch = held_in_pool(&connector, &plain, key).await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let task = {
-            let (connector, peer, gone, calls) =
-                (connector.clone(), peer.clone(), gone.clone(), calls.clone());
-            tokio::spawn(async move {
-                let mut client_gone = || {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    gone.load(Ordering::Relaxed)
-                };
-                wait_past_the_pool(&connector, &peer, &mut client_gone).await
-            })
-        };
-        until("the request asked about its client", || {
-            calls.load(Ordering::Relaxed) == 1
-        })
-        .await;
-        gone.store(true, Ordering::Relaxed);
-        drop(watch);
-        let e = task.await.unwrap().unwrap_err();
-        assert_eq!(e.etype(), &CONNECT_ADMISSION_ABANDONED);
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            count(&events, |e| matches!(e, AdmissionEvent::Served { .. })),
-            0
-        );
-        let (_s, reused) = connector.get_stream(&peer).await.unwrap();
-        assert!(reused);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn waiter_dropped_while_taking_a_pooled_connection_passes_it_on() {
         let addr = upstream().await;
         let plain_dialer = ScriptedDialer::new([]);
@@ -3824,27 +3496,6 @@ mod tests {
         assert!(reused);
         assert_eq!(dialer.started(), 1);
         dialer.gate.add_permits(1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn waiter_whose_client_is_present_is_served() {
-        let addr = upstream().await;
-        let dialer = ScriptedDialer::new([Step::Gated]);
-        let (connector, events) = connector(None);
-        let peer = peer(addr, &dialer, Some(admission(1)));
-        let gone = Arc::new(AtomicBool::new(false));
-
-        let a = enqueue_with_client(&connector, &peer, &gone).await;
-        dialer.gate.add_permits(1);
-        let (_s, reused) = a.await.unwrap().unwrap();
-        assert!(!reused);
-        assert_eq!(
-            count(&events, |e| matches!(
-                e,
-                AdmissionEvent::WaitAbandoned { .. }
-            )),
-            0
-        );
     }
 
     #[tokio::test(start_paused = true)]
