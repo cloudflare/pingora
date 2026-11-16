@@ -87,6 +87,16 @@ boringssl = [
     "openssl_derived",
 ]
 
+## Do not enforce the RSA keyUsage bit required by the negotiated cipher suite when a
+## client validates a server's RSA certificate over TLS 1.2 and earlier, matching
+## OpenSSL. TLS 1.3 and non-RSA keys are still checked. This is a BoringSSL patch
+## applied when boring-sys builds from source; a precompiled or externally supplied
+## BoringSSL must already include it, or this feature has no effect.
+boringssl_relax_cert_validation = [
+    "boringssl",
+    "pingora-core/boringssl_relax_cert_validation",
+]
+
 ## Use  [s2n-tls](https://crates.io/crates/s2n-tls) for tls
 ##
 ## Requires native s2n-tls libraries and build tooling
