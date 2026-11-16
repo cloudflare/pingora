@@ -32,3 +32,10 @@ tokio = { workspace = true, features = ["full"] }
 [features]
 default = []
 pq_use_second_keyshare = []
+# Do not enforce the RSA keyUsage bit required by the negotiated cipher suite when a
+# client validates a server's RSA certificate over TLS 1.2 and earlier. Many servers
+# present RSA certificates without that bit, and OpenSSL accepts them. TLS 1.3 and
+# non-RSA keys are still checked. boring-sys applies this as a patch when it builds
+# BoringSSL from source; a precompiled or externally supplied BoringSSL must already
+# include it, or this feature has no effect.
+relax_cert_validation = ["boring/relax-cert-validation", "boring-sys/relax-cert-validation"]
