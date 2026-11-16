@@ -287,6 +287,15 @@ mod tests {
     }
 
     #[test]
+    fn test_reset_time_ahead_of_clock() {
+        let r = Rate::new(Duration::from_secs(1));
+        r.observe(&1, 3);
+        // another thread read the clock after us and stored its reset time first
+        r.last_reset_time.store(1_000, Ordering::SeqCst);
+        assert_eq!(r.observe(&1, 2), 5);
+    }
+
+    #[test]
     fn test_observe_rate_custom_90_10() {
         let r = Rate::new(Duration::from_secs(1));
         let key = 1;
