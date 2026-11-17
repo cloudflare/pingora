@@ -17,10 +17,12 @@
 use crate::connectors::{l4::BindTo, ConnectAdmission, L4Connect};
 use crate::protocols::l4::socket::SocketAddr;
 use crate::protocols::tls::CaType;
+#[cfg(feature = "boringssl")]
+use crate::protocols::tls::CertVerifyHook;
+#[cfg(feature = "openssl_derived")]
+use crate::protocols::tls::HandshakeCompleteHook;
 #[cfg(feature = "s2n")]
 use crate::protocols::tls::PskType;
-#[cfg(feature = "openssl_derived")]
-use crate::protocols::tls::{HandshakeCompleteHook, VerifyCallback};
 #[cfg(unix)]
 use crate::protocols::ConnFdReusable;
 use crate::protocols::TcpKeepalive;
@@ -305,13 +307,13 @@ pub trait Peer: Display + Clone {
             .as_ref()
     }
 
-    /// Returns a callback that should be run while the upstream's certificate chain is verified.
+    /// Returns a hook that should be run once after the upstream's certificate chain is verified.
     ///
-    /// See [`PeerOptions::upstream_tls_verify_callback`].
-    #[cfg(feature = "openssl_derived")]
-    fn upstream_tls_verify_callback(&self) -> Option<&VerifyCallback> {
+    /// See [`PeerOptions::upstream_tls_cert_verify_hook`].
+    #[cfg(feature = "boringssl")]
+    fn upstream_tls_cert_verify_hook(&self) -> Option<&CertVerifyHook> {
         self.get_peer_options()?
-            .upstream_tls_verify_callback
+            .upstream_tls_cert_verify_hook
             .as_ref()
     }
 }
@@ -601,34 +603,43 @@ pub struct PeerOptions {
     #[cfg(feature = "openssl_derived")]
     #[derivative(Debug = "ignore")]
     pub upstream_tls_handshake_complete_hook: Option<HandshakeCompleteHook>,
-    /// Callback run while the upstream's certificate chain is verified, with the semantics of an
-    /// `SSL_set_verify` callback.
+    /// Hook run once after the upstream's certificate chain is verified, with the result of that
+    /// verification and the store context holding the chain.
     ///
-    /// It is called with the result so far (`preverify_ok`) for each certificate in the built
-    /// chain and for each error found, and its return value replaces that result: returning
-    /// `false` fails verification and stops it, returning `true` for an error accepts the chain
-    /// despite that error, and returning `preverify_ok` only observes.
-    /// [`X509StoreContextRef::chain`] holds the chain built so far.
+    /// The hook runs once with the final verdict, which includes the checks BoringSSL makes after
+    /// the leaf, such as name constraints and policies. [`X509StoreContextRef::chain`] holds the
+    /// whole built chain, leaf first, when the chain verified, and the chain built so far when it
+    /// did not. The hook can only reject: returning `false` fails a verified chain, and returning
+    /// `true` cannot accept one that failed. To report why it rejected, set an error with
+    /// [`X509StoreContextRef::set_error`] before returning `false`; otherwise
+    /// `X509_V_ERR_APPLICATION_VERIFICATION` is reported.
     ///
-    /// It runs inside the TLS library's verify callback, so a panic aborts the process.
+    /// It runs inside the TLS library's verify callback. A panic in the hook is caught, logged and
+    /// treated as a rejection, unless the binary is built with `panic = "abort"`, in which case it
+    /// aborts the process.
     ///
-    /// It also runs when certificate verification is off (`verify_cert` is false or the SNI is
-    /// empty), where its return value cannot fail the handshake, though returning `false` still
-    /// stops verification.
+    /// When certificate verification is off (`verify_cert` is false or the SNI is empty) it still
+    /// runs, but its result cannot fail the handshake.
     ///
     /// It runs during each full handshake when the server's certificate arrives, before the
     /// server has proven it holds the certificate's key, so being called does not mean the
     /// handshake will succeed. It does not run for resumed sessions, on renegotiation, or for
     /// connections reused from the pool. It is not part of the connection reuse key either, so a
-    /// pooled connection established without it, or with another callback, can be reused for
-    /// this peer. For [`HttpPeer`], use a distinct `group_key` to keep them apart.
+    /// pooled connection established without it, or with another hook, can be reused for this
+    /// peer and skip it. For [`HttpPeer`], use a distinct `group_key` to keep them apart.
     ///
-    /// Currently only enabled for openssl variants.
+    /// The connector's TLS context must have been built by this crate's
+    /// [`TransportConnector`](crate::connectors::TransportConnector), which installs the
+    /// context-wide callback that runs this hook; connecting with a hook through a context
+    /// without it fails rather than skipping the hook.
+    ///
+    /// Currently only enabled for BoringSSL.
     ///
     /// [`X509StoreContextRef::chain`]: crate::tls::x509::X509StoreContextRef::chain
-    #[cfg(feature = "openssl_derived")]
+    /// [`X509StoreContextRef::set_error`]: crate::tls::x509::X509StoreContextRef::set_error
+    #[cfg(feature = "boringssl")]
     #[derivative(Debug = "ignore")]
-    pub upstream_tls_verify_callback: Option<VerifyCallback>,
+    pub upstream_tls_cert_verify_hook: Option<CertVerifyHook>,
 }
 
 impl PeerOptions {
@@ -676,7 +687,8 @@ impl PeerOptions {
             #[cfg(feature = "openssl_derived")]
             upstream_tls_handshake_complete_hook: None,
             #[cfg(feature = "openssl_derived")]
-            upstream_tls_verify_callback: None,
+            #[cfg(feature = "boringssl")]
+            upstream_tls_cert_verify_hook: None,
         }
     }
 
