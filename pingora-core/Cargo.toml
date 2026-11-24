@@ -82,6 +82,8 @@ nix = { version = "~0.31.1", features = ["socket", "net", "fs", "uio"] }
 windows-sys = { version = "0.59.0", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
+foreign-types = "0.3"
+foreign-types-shared = "0.3"
 httparse = { workspace = true }
 criterion = { version = "0.7", features = ["async_tokio"] }
 h2 = { workspace = true, features = ["unstable"] }

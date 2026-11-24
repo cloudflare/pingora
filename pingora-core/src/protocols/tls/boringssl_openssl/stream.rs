@@ -275,7 +275,6 @@ mod tests {
     use crate::tls::ssl::{self, SslFiletype};
     use std::io::IoSlice;
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
     use tokio::io::{
         self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf,
@@ -284,12 +283,12 @@ mod tests {
     /// TLS `ContentType::application_data`; TLS 1.3 also wraps handshake messages in it.
     const APPLICATION_DATA: u8 = 23;
 
-    /// A transport that keeps a copy of every byte written through it, and makes each write
-    /// wait once first, as a full socket does, so that every TLS write is retried.
+    /// Records the ciphertext and can make a write wait once, as a full socket does.
     struct Tap {
         io: DuplexStream,
-        written: Arc<Mutex<Vec<u8>>>,
-        stalled: bool,
+        written: Vec<u8>,
+        stall_next_write: bool,
+        stall_every_write: bool,
     }
 
     impl AsyncRead for Tap {
@@ -308,14 +307,14 @@ mod tests {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            self.stalled = !self.stalled;
-            if self.stalled {
+            if std::mem::take(&mut self.stall_next_write) {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
+            self.stall_next_write = self.stall_every_write;
             let result = Pin::new(&mut self.io).poll_write(cx, buf);
             if let Poll::Ready(Ok(n)) = result {
-                self.written.lock().unwrap().extend_from_slice(&buf[..n]);
+                self.written.extend_from_slice(&buf[..n]);
             }
             result
         }
@@ -343,7 +342,7 @@ mod tests {
 
     /// A context with pingora's partial-write mode, so records are cut as in production, but
     /// without its `ACCEPT_MOVING_WRITE_BUFFER`, so a write retried from a moved buffer fails.
-    fn strict_context(server: bool) -> ssl::SslContext {
+    fn strict_context(server: bool) -> ssl::SslContextBuilder {
         let mut ctx = ssl::SslContext::builder(ssl::SslMethod::tls()).unwrap();
         if server {
             let cert = format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR"));
@@ -354,7 +353,7 @@ mod tests {
             ctx.set_verify(ssl::SslVerifyMode::NONE);
         }
         ctx.set_mode(ssl::SslMode::ENABLE_PARTIAL_WRITE);
-        ctx.build()
+        ctx
     }
 
     /// Writes `slices` to a TLS connection with vectored writes, as h2 and the HTTP/1.1
@@ -382,19 +381,19 @@ mod tests {
             received
         });
 
-        let ssl = ssl::Ssl::new(&strict_context(false)).unwrap();
-        let written = Arc::new(Mutex::new(Vec::new()));
+        let ssl = ssl::Ssl::new(&strict_context(false).build()).unwrap();
         let tap = Tap {
             io: client_io,
-            written: written.clone(),
-            stalled: false,
+            written: Vec::new(),
+            stall_next_write: true,
+            stall_every_write: true,
         };
         let mut client = SslStream::new(ssl, tap).unwrap();
         if write_coalescing {
             client.enable_write_coalescing();
         }
         client.connect().await.unwrap();
-        let handshake_len = written.lock().unwrap().len();
+        let handshake_len = client.get_ref().written.len();
 
         let mut bufs: Vec<IoSlice> = slices.iter().map(|slice| IoSlice::new(slice)).collect();
         let mut bufs = &mut bufs[..];
@@ -405,8 +404,7 @@ mod tests {
         client.flush().await.unwrap();
 
         assert_eq!(server.await.unwrap(), sent);
-        let wire = written.lock().unwrap();
-        application_data_records(&wire[handshake_len..])
+        application_data_records(&client.get_ref().written[handshake_len..])
     }
 
     /// h2 hands a DATA frame of 256 bytes or more to the transport as two slices, the
@@ -437,17 +435,19 @@ mod tests {
         );
     }
 
-    /// A connected client and server, each writing through a [`Tap`] and with
-    /// [`strict_context`], so every write on either side is retried after `Pending` and a retry
-    /// from a moved buffer fails.
-    async fn retrying_pair(write_coalescing: bool) -> (SslStream<Tap>, SslStream<Tap>) {
+    async fn tls_pair(
+        client_context: ssl::SslContextBuilder,
+        write_coalescing: bool,
+        stall_every_write: bool,
+    ) -> (SslStream<Tap>, SslStream<Tap>) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let stream = |server: bool, io: DuplexStream| {
-            let ssl = ssl::Ssl::new(&strict_context(server)).unwrap();
+        let stream = |ctx: ssl::SslContextBuilder, io: DuplexStream| {
+            let ssl = ssl::Ssl::new(&ctx.build()).unwrap();
             let tap = Tap {
                 io,
-                written: Arc::new(Mutex::new(Vec::new())),
-                stalled: false,
+                written: Vec::new(),
+                stall_next_write: stall_every_write,
+                stall_every_write,
             };
             let mut stream = SslStream::new(ssl, tap).unwrap();
             if write_coalescing {
@@ -455,14 +455,234 @@ mod tests {
             }
             stream
         };
-        let mut server = stream(true, server_io);
+        let mut server = stream(strict_context(true), server_io);
         let server = tokio::spawn(async move {
             server.accept().await.unwrap();
             server
         });
-        let mut client = stream(false, client_io);
+        let mut client = stream(client_context, client_io);
         client.connect().await.unwrap();
         (client, server.await.unwrap())
+    }
+
+    fn set_fragment_limit(client: &mut SslStream<Tap>, limit: u16) {
+        use crate::tls::ssl_sys;
+        #[cfg(feature = "openssl")]
+        use foreign_types::ForeignTypeRef;
+        #[cfg(feature = "boringssl")]
+        use foreign_types_shared::ForeignTypeRef;
+
+        let ssl = client.ssl.ssl().as_ptr();
+        #[cfg(feature = "boringssl")]
+        // SAFETY: The test exclusively owns the live SSL object, with no write pending.
+        assert_eq!(
+            unsafe { ssl_sys::SSL_set_max_send_fragment(ssl, limit.into()) },
+            1
+        );
+        #[cfg(feature = "openssl")]
+        {
+            const SSL_CTRL_SET_MAX_SEND_FRAGMENT: std::ffi::c_int = 52;
+            const SSL_CTRL_SET_SPLIT_SEND_FRAGMENT: std::ffi::c_int = 125;
+            // OpenSSL clamps the split size when the maximum shrinks. Raise both limits.
+            for command in [
+                SSL_CTRL_SET_MAX_SEND_FRAGMENT,
+                SSL_CTRL_SET_SPLIT_SEND_FRAGMENT,
+            ] {
+                // SAFETY: The test exclusively owns the live SSL object, and both commands
+                // take an integer fragment size.
+                let result =
+                    unsafe { ssl_sys::SSL_ctrl(ssl, command, limit.into(), std::ptr::null_mut()) };
+                assert_eq!(result, 1);
+            }
+        }
+    }
+
+    /// Returns the first completed write's byte count and the total records on the wire.
+    async fn send_slices(
+        client: &mut SslStream<Tap>,
+        server: &mut SslStream<Tap>,
+        slices: &[&[u8]],
+    ) -> (usize, usize) {
+        let wire_start = client.get_ref().written.len();
+        let expected = slices.concat();
+        let mut received = vec![0; expected.len()];
+        let mut slices: Vec<_> = slices.iter().map(|slice| IoSlice::new(slice)).collect();
+        let mut remaining = &mut slices[..];
+        let send = async {
+            let first = client.write_vectored(remaining).await.unwrap();
+            assert_ne!(first, 0);
+            IoSlice::advance_slices(&mut remaining, first);
+            while !remaining.is_empty() {
+                let n = client.write_vectored(remaining).await.unwrap();
+                assert_ne!(n, 0);
+                IoSlice::advance_slices(&mut remaining, n);
+            }
+            first
+        };
+        let (first, read) = tokio::join!(send, server.read_exact(&mut received));
+        read.unwrap();
+        assert_eq!(received, expected);
+        let records = application_data_records(&client.get_ref().written[wire_start..]);
+        (first, records)
+    }
+
+    #[cfg(feature = "openssl")]
+    async fn check_openssl_small_record_retry(retry_probe: bool) {
+        // Keep scheduling yields out of the experiment so only the explicitly armed write
+        // goes through WANT_WRITE.
+        tokio::task::unconstrained(async {
+            let frame_head = [1; 256];
+            let frame_tail = [2; 31 * 512];
+            let frame: &[&[u8]] = &[&frame_head, &frame_tail];
+            let probe_tail = [3; 512];
+            let probe: &[&[u8]] = &[&frame_head, &probe_tail];
+            let scalar: &[&[u8]] = &[&[4; 4096]];
+            let (mut client, mut server) = tls_pair(strict_context(false), true, false).await;
+            set_fragment_limit(&mut client, 512);
+            // The first short coalesced write teaches the 512-byte cap.
+            assert_eq!(
+                send_slices(&mut client, &mut server, frame).await,
+                (512, 32)
+            );
+            assert_eq!(
+                send_slices(&mut client, &mut server, frame).await,
+                (256, 32)
+            );
+            if retry_probe {
+                for _ in 1..64 {
+                    assert_eq!(send_slices(&mut client, &mut server, probe).await, (256, 2));
+                }
+            }
+            client.get_mut().stall_next_write = true;
+            if retry_probe {
+                assert_eq!(send_slices(&mut client, &mut server, probe).await, (768, 2));
+            } else {
+                assert_eq!(
+                    send_slices(&mut client, &mut server, scalar).await,
+                    (1024, 8)
+                );
+            }
+            assert_eq!(
+                send_slices(&mut client, &mut server, frame).await,
+                (256, 32)
+            );
+        })
+        .await;
+    }
+
+    #[cfg(feature = "openssl")]
+    #[tokio::test]
+    async fn openssl_passthrough_retry_preserves_small_record_limit() {
+        check_openssl_small_record_retry(false).await;
+    }
+
+    #[cfg(feature = "openssl")]
+    #[tokio::test]
+    async fn openssl_probe_retry_preserves_small_record_limit() {
+        check_openssl_small_record_retry(true).await;
+    }
+
+    #[cfg(feature = "boringssl")]
+    #[tokio::test]
+    async fn boringssl_probe_retry_can_recover_after_a_transient_short_write() {
+        tokio::task::unconstrained(async {
+            let (mut client, mut server) = tls_pair(strict_context(false), true, false).await;
+            set_fragment_limit(&mut client, 512);
+            let frame: &[&[u8]] = &[&[1; 256], &[2; 512]];
+            assert_eq!(send_slices(&mut client, &mut server, frame).await, (512, 2));
+
+            set_fragment_limit(&mut client, 16 * 1024);
+            for _ in 0..64 {
+                assert_eq!(send_slices(&mut client, &mut server, frame).await, (256, 2));
+            }
+            client.get_mut().stall_next_write = true;
+            assert_eq!(send_slices(&mut client, &mut server, frame).await, (768, 1));
+            assert_eq!(send_slices(&mut client, &mut server, frame).await, (768, 1));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn full_size_h2_frames_keep_two_records_and_recover_after_limit_change() {
+        tokio::task::unconstrained(async {
+            let (mut client, mut server) = tls_pair(strict_context(false), true, false).await;
+            set_fragment_limit(&mut client, 12 * 1024);
+            let frame_head = [1; 256];
+            let prime: &[&[u8]] = &[&frame_head, &[2; 13000]];
+            assert_eq!(
+                send_slices(&mut client, &mut server, prime).await,
+                (12 * 1024, 2)
+            );
+            // The two slices of a 16 KiB h2 DATA frame, including its 9-byte frame head.
+            let frame: &[&[u8]] = &[&frame_head, &[3; 16 * 1024 + 9 - 256]];
+            // A probe at the smaller limit still preserves both records and byte counts.
+            for _ in 0..64 + 1 {
+                assert_eq!(
+                    send_slices(&mut client, &mut server, frame).await,
+                    (12 * 1024, 2)
+                );
+            }
+            set_fragment_limit(&mut client, 16 * 1024);
+            // The first probe backed off, so the next probe comes after 128 more frames.
+            for _ in 0..128 {
+                assert_eq!(
+                    send_slices(&mut client, &mut server, frame).await,
+                    (12 * 1024, 2)
+                );
+            }
+            // The probe offers a full record, and the stream now takes it whole.
+            assert_eq!(
+                send_slices(&mut client, &mut server, frame).await,
+                (16 * 1024, 2)
+            );
+            assert_eq!(send_slices(&mut client, &mut server, frame).await, (256, 2));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn full_size_h2_frames_keep_two_records_when_the_limit_grows_part_way() {
+        tokio::task::unconstrained(async {
+            let (mut client, mut server) = tls_pair(strict_context(false), true, false).await;
+            set_fragment_limit(&mut client, 12 * 1024);
+            let frame_head = [1; 256];
+            let prime: &[&[u8]] = &[&frame_head, &[2; 13000]];
+            assert_eq!(
+                send_slices(&mut client, &mut server, prime).await,
+                (12 * 1024, 2)
+            );
+            // The two slices of a 16 KiB h2 DATA frame, including its 9-byte frame head.
+            let frame: &[&[u8]] = &[&frame_head, &[3; 16 * 1024 + 9 - 256]];
+            for _ in 0..64 {
+                assert_eq!(
+                    send_slices(&mut client, &mut server, frame).await,
+                    (12 * 1024, 2)
+                );
+            }
+            // The due probe offers a full record, and the new limit cuts it short.
+            set_fragment_limit(&mut client, 12 * 1024 + 1);
+            for _ in 0..2 {
+                assert_eq!(
+                    send_slices(&mut client, &mut server, frame).await,
+                    (12 * 1024 + 1, 2)
+                );
+            }
+            // A single slice the stream takes in one record at a larger limit raises the
+            // estimate to that record.
+            set_fragment_limit(&mut client, 14 * 1024);
+            let scalar: &[&[u8]] = &[&[4; 16 * 1024]];
+            assert_eq!(
+                send_slices(&mut client, &mut server, scalar).await,
+                (14 * 1024, 2)
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    send_slices(&mut client, &mut server, frame).await,
+                    (14 * 1024, 2)
+                );
+            }
+        })
+        .await;
     }
 
     /// Body piece sizes around the h2 chaining thresholds (256 B, 1 KiB) and one TLS record.
@@ -497,10 +717,10 @@ mod tests {
         received
     }
 
-    /// Runs `streams` concurrent h2 requests over [`retrying_pair`]; the server echoes each
-    /// body back in pieces of other sizes.
+    /// Runs `streams` concurrent h2 requests over TLS with write retries. The server echoes
+    /// each body back in pieces of other sizes.
     async fn echo_over_h2(write_coalescing: bool, streams: usize) {
-        let (client, server) = retrying_pair(write_coalescing).await;
+        let (client, server) = tls_pair(strict_context(false), write_coalescing, true).await;
         let server = tokio::spawn(async move {
             let mut connection = h2::server::handshake(server).await.unwrap();
             let mut echoes = Vec::new();
@@ -519,27 +739,33 @@ mod tests {
                 echo.await.unwrap();
             }
         });
-        let (send_request, connection) = h2::client::handshake(client).await.unwrap();
-        let connection = tokio::spawn(connection);
-        let mut requests = Vec::new();
-        for i in 0..streams {
-            let mut send_request = send_request.clone().ready().await.unwrap();
-            requests.push(tokio::spawn(async move {
-                let body: Vec<u8> = (0..300_000).map(|j| (j ^ i) as u8).collect();
-                let request = http::Request::post("https://pingora.org/")
-                    .body(())
-                    .unwrap();
-                let (response, mut stream) = send_request.send_request(request, false).unwrap();
-                send_in_pieces(&mut stream, &body, i);
-                let echoed = read_body(response.await.unwrap().into_body()).await;
-                assert!(echoed == body, "stream {i} came back changed");
-            }));
+        let (send_request, mut connection) = h2::client::handshake(client).await.unwrap();
+        let exchange = async {
+            let mut requests = Vec::new();
+            for i in 0..streams {
+                let mut send_request = send_request.clone().ready().await.unwrap();
+                requests.push(tokio::spawn(async move {
+                    let body: Vec<u8> = (0..300_000).map(|j| (j ^ i) as u8).collect();
+                    let request = http::Request::post("https://pingora.org/")
+                        .body(())
+                        .unwrap();
+                    let (response, mut stream) = send_request.send_request(request, false).unwrap();
+                    send_in_pieces(&mut stream, &body, i);
+                    let echoed = read_body(response.await.unwrap().into_body()).await;
+                    assert!(echoed == body, "stream {i} came back changed");
+                }));
+            }
+            for request in requests {
+                request.await.unwrap();
+            }
+        };
+        tokio::select! {
+            () = exchange => (),
+            result = &mut connection => panic!("h2 connection ended during body exchange: {result:?}"),
         }
-        for request in requests {
-            request.await.unwrap();
-        }
-        drop(send_request);
-        connection.await.unwrap().unwrap();
+        // All bodies have been verified. End the connection here instead of racing the
+        // peer to shut down the duplex transport while control frames may still be queued.
+        drop(connection);
         server.await.unwrap();
     }
 
@@ -590,7 +816,7 @@ mod tests {
         // A second handle to shut down the write side, so that the server sees a FIN and not a
         // reset, whatever TLS data the client has not read.
         let half = tcp.try_clone().unwrap();
-        let ssl = ssl::Ssl::new(&strict_context(false)).unwrap();
+        let ssl = ssl::Ssl::new(&strict_context(false).build()).unwrap();
         let mut client = SslStream::new(ssl, TcpStream::from_std(tcp).unwrap()).unwrap();
         client.connect().await.unwrap();
         let server = server.await.unwrap();
