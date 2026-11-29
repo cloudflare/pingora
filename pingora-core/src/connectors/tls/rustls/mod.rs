@@ -474,12 +474,10 @@ mod tests {
         key_rel: &str,
     ) -> Result<()> {
         let dir = env!("CARGO_MANIFEST_DIR");
-        let acceptor = TlsSettings::intermediate(
-            &format!("{dir}/{cert_rel}"),
-            &format!("{dir}/{key_rel}"),
-        )
-        .unwrap()
-        .build();
+        let acceptor =
+            TlsSettings::intermediate(&format!("{dir}/{cert_rel}"), &format!("{dir}/{key_rel}"))
+                .unwrap()
+                .build();
 
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
         let server = tokio::spawn(async move {
