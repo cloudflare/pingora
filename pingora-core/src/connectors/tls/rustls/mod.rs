@@ -222,26 +222,33 @@ where
     }
 
     let mut domain = peer.sni().to_string();
+    let disable_sni = peer.sni().is_empty();
 
-    if let Some(updated_config) = updated_config_opt.as_mut() {
-        let verification_mode = if peer.sni().is_empty() {
+    let verification_mode = if disable_sni {
+        /* NOTE: technically we can still verify who signs the cert but turn it off to be
+        consistent with nginx's behavior */
+        Some(VerificationMode::SkipAll) // disable verification if sni does not exist
+    } else if !peer.verify_cert() {
+        Some(VerificationMode::SkipAll)
+    } else if !peer.verify_hostname() {
+        Some(VerificationMode::SkipHostname)
+    } else {
+        // if sni had underscores in leftmost label replace and add
+        if let Some(sni_s) = replace_leftmost_underscore(peer.sni()) {
+            domain = sni_s;
+        }
+        None
+        // to use the custom verifier for the full verify:
+        // Some(VerificationMode::Full)
+    };
+
+    if disable_sni || verification_mode.is_some() {
+        let updated_config =
+            updated_config_opt.get_or_insert_with(|| RusTlsClientConfig::clone(config));
+
+        if disable_sni {
             updated_config.enable_sni = false;
-            /* NOTE: technically we can still verify who signs the cert but turn it off to be
-            consistent with nginx's behavior */
-            Some(VerificationMode::SkipAll) // disable verification if sni does not exist
-        } else if !peer.verify_cert() {
-            Some(VerificationMode::SkipAll)
-        } else if !peer.verify_hostname() {
-            Some(VerificationMode::SkipHostname)
-        } else {
-            // if sni had underscores in leftmost label replace and add
-            if let Some(sni_s) = replace_leftmost_underscore(peer.sni()) {
-                domain = sni_s;
-            }
-            None
-            // to use the custom verifier for the full verify:
-            // Some(VerificationMode::Full)
-        };
+        }
 
         // Builds the custom_verifier when verification_mode is set.
         if let Some(mode) = verification_mode {
@@ -259,19 +266,6 @@ where
 
     // TODO: curve setup from peer
     // - second key share from peer, currently only used in boringssl with PQ features
-
-    // Patch config for dangerous verifier if needed, but only in test builds.
-    #[cfg(test)]
-    if !peer.verify_cert() || !peer.verify_hostname() {
-        use crate::connectors::http::rustls_no_verify::apply_no_verify;
-        if let Some(cfg) = updated_config_opt.as_mut() {
-            apply_no_verify(cfg);
-        } else {
-            let mut tmp = RusTlsClientConfig::clone(config);
-            apply_no_verify(&mut tmp);
-            updated_config_opt = Some(tmp);
-        }
-    }
 
     let tls_conn = if let Some(cfg) = updated_config_opt {
         RusTlsConnector::from(Arc::new(cfg))
@@ -382,5 +376,200 @@ impl RusTlsServerCertVerifier for CustomServerCertVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.delegate.supported_verify_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listeners::tls::TlsSettings;
+    use crate::protocols::l4::socket::SocketAddr;
+    use std::fmt::{Display, Formatter, Result as FmtResult};
+
+    #[derive(Clone)]
+    struct CustomPeer {
+        addr: SocketAddr,
+        sni: String,
+        verify_cert: bool,
+        verify_hostname: bool,
+    }
+
+    impl CustomPeer {
+        fn new(sni: &str, verify_cert: bool, verify_hostname: bool) -> Self {
+            Self {
+                addr: SocketAddr::Inet("127.0.0.1:443".parse().unwrap()),
+                sni: sni.to_string(),
+                verify_cert,
+                verify_hostname,
+            }
+        }
+    }
+
+    impl Display for CustomPeer {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+            write!(f, "{}", self.sni)
+        }
+    }
+
+    impl Peer for CustomPeer {
+        fn address(&self) -> &SocketAddr {
+            &self.addr
+        }
+
+        fn tls(&self) -> bool {
+            true
+        }
+
+        fn sni(&self) -> &str {
+            &self.sni
+        }
+
+        fn reuse_hash(&self) -> u64 {
+            0
+        }
+
+        fn verify_cert(&self) -> bool {
+            self.verify_cert
+        }
+
+        fn verify_hostname(&self) -> bool {
+            self.verify_hostname
+        }
+    }
+
+    #[derive(Clone)]
+    struct TraitDefaultPeer {
+        addr: SocketAddr,
+        sni: String,
+    }
+
+    impl Display for TraitDefaultPeer {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+            write!(f, "{}", self.sni)
+        }
+    }
+
+    impl Peer for TraitDefaultPeer {
+        fn address(&self) -> &SocketAddr {
+            &self.addr
+        }
+
+        fn tls(&self) -> bool {
+            true
+        }
+
+        fn sni(&self) -> &str {
+            &self.sni
+        }
+
+        fn reuse_hash(&self) -> u64 {
+            0
+        }
+    }
+
+    async fn connect_with_fixture<P: Peer + Send + Sync>(
+        peer: &P,
+        ca_rel: Option<&str>,
+        cert_rel: &str,
+        key_rel: &str,
+    ) -> Result<()> {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let acceptor = TlsSettings::intermediate(
+            &format!("{dir}/{cert_rel}"),
+            &format!("{dir}/{key_rel}"),
+        )
+        .unwrap()
+        .build();
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move {
+            let _ = acceptor.tls_handshake(server_io).await;
+        });
+
+        let options = ca_rel.map(|rel| {
+            let mut opts = ConnectorOptions::new(1);
+            opts.ca_file = Some(format!("{dir}/{rel}"));
+            opts
+        });
+        let connector = Connector::new(options);
+        let res = connect(client_io, peer, None, &connector.ctx)
+            .await
+            .map(|_| ());
+        server.abort();
+        res
+    }
+
+    #[tokio::test]
+    async fn custom_peer_without_options_respects_skip_all_verification() {
+        let default_peer = TraitDefaultPeer {
+            addr: SocketAddr::Inet("127.0.0.1:443".parse().unwrap()),
+            sni: "wrong.example".to_string(),
+        };
+        assert!(!default_peer.verify_cert());
+        assert!(!default_peer.verify_hostname());
+        assert!(default_peer.get_peer_options().is_none());
+
+        connect_with_fixture(
+            &default_peer,
+            None,
+            "tests/certs/verify-leaf.crt",
+            "tests/certs/verify-leaf.key",
+        )
+        .await
+        .unwrap();
+
+        let custom_peer = CustomPeer::new("wrong.example", false, false);
+        connect_with_fixture(
+            &custom_peer,
+            None,
+            "tests/certs/verify-leaf.crt",
+            "tests/certs/verify-leaf.key",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_peer_without_options_respects_skip_hostname() {
+        let peer = CustomPeer::new("wrong.example", true, false);
+
+        // Trusted CA + mismatched hostname succeeds via VerificationMode::SkipHostname.
+        connect_with_fixture(
+            &peer,
+            Some("tests/certs/verify-ca.crt"),
+            "tests/certs/verify-leaf.crt",
+            "tests/certs/verify-leaf.key",
+        )
+        .await
+        .unwrap();
+
+        // Untrusted CA still fails when verify_cert() == true.
+        connect_with_fixture(
+            &peer,
+            None,
+            "tests/certs/verify-leaf.crt",
+            "tests/certs/verify-leaf.key",
+        )
+        .await
+        .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn custom_peer_without_options_normalizes_leftmost_underscore_sni() {
+        let peer = CustomPeer::new("sub_1.verify.test", true, true);
+        let err = connect_with_fixture(
+            &peer,
+            Some("tests/certs/verify-ca.crt"),
+            "tests/certs/verify-leaf.crt",
+            "tests/certs/verify-leaf.key",
+        )
+        .await
+        .unwrap_err();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SNI: sub-1.verify.test"),
+            "expected leftmost underscore to be normalized before handshake, got: {msg}"
+        );
     }
 }
