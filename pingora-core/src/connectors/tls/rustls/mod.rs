@@ -225,6 +225,10 @@ where
 
     if let Some(updated_config) = updated_config_opt.as_mut() {
         let verification_mode = if peer.sni().is_empty() {
+            // rustls requires a valid ServerName even when verification is disabled
+            // so here we use a placeholder value since SkipAll doesn't use it for validation
+            domain = String::from("a");
+
             updated_config.enable_sni = false;
             /* NOTE: technically we can still verify who signs the cert but turn it off to be
             consistent with nginx's behavior */
