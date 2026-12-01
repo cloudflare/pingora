@@ -393,13 +393,13 @@ impl RusTlsServerCertVerifier for CustomServerCertVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::server::ServerConfig;
-    use tokio::net::TcpListener;
-    use pingora_rustls::load_certs_and_key_files;
     use crate::connectors::http::Connector;
-    use crate::prelude::HttpPeer;
-    use tokio::io::{AsyncWriteExt, AsyncReadExt};
     use crate::connectors::ConnectorOptions;
+    use crate::prelude::HttpPeer;
+    use pingora_rustls::load_certs_and_key_files;
+    use rustls::server::ServerConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn test_empty_sni_peer_ignores_validation() {
