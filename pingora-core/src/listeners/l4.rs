@@ -633,13 +633,19 @@ mod test {
             addr.into(),
             Some(sock_opt_no_reuseport.clone()),
         ));
+        #[cfg(unix)]
         let listener1 = builder1.listen(None).await.unwrap();
+        #[cfg(windows)]
+        let listener1 = builder1.listen().await.unwrap();
 
         // Try to create second listener with the same address and no SO_REUSEPORT
         // This should fail with "address already in use"
         let mut builder2 = ListenerEndpoint::builder();
         builder2.listen_addr(ServerAddress::Tcp(addr.into(), Some(sock_opt_no_reuseport)));
+        #[cfg(unix)]
         let result = builder2.listen(None).await;
+        #[cfg(windows)]
+        let result = builder2.listen().await;
 
         // The second bind should fail
         assert!(result.is_err());
