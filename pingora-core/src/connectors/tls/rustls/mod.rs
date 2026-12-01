@@ -384,3 +384,54 @@ impl RusTlsServerCertVerifier for CustomServerCertVerifier {
         self.delegate.supported_verify_schemes()
     }
 }
+
+#[cfg(feature = "rustls")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::server::ServerConfig;
+    use tokio::net::TcpListener;
+    use pingora_rustls::load_certs_and_key_files;
+    use crate::connectors::http::Connector;
+    use crate::prelude::HttpPeer;
+    use tokio::io::{AsyncWriteExt, AsyncReadExt};
+    use crate::connectors::ConnectorOptions;
+
+    #[tokio::test]
+    async fn test_empty_sni_peer_ignores_validation() {
+        pingora_rustls::install_default_crypto_provider();
+        let cert_path = format!("{}/tests/certs/verify-leaf.crt", env!("CARGO_MANIFEST_DIR"));
+        let key_path = format!("{}/tests/certs/verify-leaf.key", env!("CARGO_MANIFEST_DIR"));
+
+        let (certs, key) = load_certs_and_key_files(&cert_path, &key_path)
+            .unwrap()
+            .unwrap();
+        let config =
+            ServerConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13])
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+        let acceptor = crate::listeners::tls::Acceptor::from_server_config(Arc::new(config));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (tcp_stream, _) = listener.accept().await.unwrap();
+            let stream: crate::protocols::l4::stream::Stream = tcp_stream.into();
+            let mut tls_stream = acceptor.tls_handshake(stream).await.unwrap();
+            let mut buf = [0; 1024];
+            let _ = tls_stream.read(&mut buf).await.unwrap();
+            tls_stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+                .await
+                .unwrap();
+            tls_stream.flush().await.unwrap();
+        });
+
+        let connector = Connector::new(None);
+        let peer = HttpPeer::new(addr, true, "".to_string()).unwrap();
+        let result = connector.get_http_session(&peer).await;
+        assert!(result.is_ok(), "{:?}", result.err().unwrap());
+    }
+}
