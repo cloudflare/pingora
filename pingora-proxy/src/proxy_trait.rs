@@ -687,6 +687,10 @@ where
 
     /// Similar to [Self::response_filter()] but for response body chunks
     ///
+    /// When an HTTP/2 upstream ends its response with trailers, this is called once more with no
+    /// body and `end_of_stream` set, just before [Self::response_trailer_filter()], so that a
+    /// filter can return what it buffered.
+    ///
     /// The async nature of this function allows implementations to await I/O or offload expensive
     /// work without blocking the task processing the request.
     async fn response_body_filter(
