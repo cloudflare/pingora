@@ -590,7 +590,8 @@ impl InterpretCacheControl for CacheControl {
     fn serve_stale_while_revalidate_duration(&self) -> Option<Duration> {
         // RFC 7234: these directives forbid serving stale.
         // https://datatracker.ietf.org/doc/html/rfc7234#section-4.2.4
-        if self.must_revalidate()
+        if self.no_cache()
+            || self.must_revalidate()
             || self.proxy_revalidate()
             || self.has_directive(&DirectiveKey::SMaxAge)
         {
@@ -602,7 +603,8 @@ impl InterpretCacheControl for CacheControl {
     }
 
     fn serve_stale_if_error_duration(&self) -> Option<Duration> {
-        if self.must_revalidate()
+        if self.no_cache()
+            || self.must_revalidate()
             || self.proxy_revalidate()
             || self.has_directive(&DirectiveKey::SMaxAge)
         {
