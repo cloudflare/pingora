@@ -34,6 +34,9 @@
 //! run it.
 //!
 //! See `examples/load_balancer.rs` for a detailed example.
+//!
+//! For an introduction to this crate's interfaces and the stages of a request, see the
+//! [user guide](https://github.com/cloudflare/pingora/blob/main/docs/user_guide/index.md).
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -60,7 +63,8 @@ use pingora_core::apps::{
     HttpPersistentSettings, HttpServerApp, HttpServerOptions, ReusedHttpStream,
 };
 use pingora_core::connectors::http::custom;
-use pingora_core::connectors::{http::Connector, ConnectorOptions};
+use pingora_core::connectors::http::{admission_applies, Connector};
+use pingora_core::connectors::ConnectorOptions;
 use pingora_core::modules::http::compression::ResponseCompressionBuilder;
 use pingora_core::modules::http::{HttpModuleCtx, HttpModules};
 use pingora_core::protocols::http::client::HttpSession as ClientSession;
@@ -445,21 +449,58 @@ where
     }
 
     // return bool: server_session can be reused, and error if any
+    //
+    // `h1_retry` holds the reuse hashes of the peers that downgraded this request from h2. It is
+    // filled here and carried across the retries of one request, which may alternate between
+    // peers.
     async fn proxy_to_upstream(
         &self,
         session: &mut Session<DS>,
         ctx: &mut <SV as ProxyHttp<DS>>::CTX,
+        h1_retry: &mut Vec<u64>,
     ) -> (bool, Option<Box<Error>>)
     where
         SV: ProxyHttp<DS> + Send + Sync,
         <SV as ProxyHttp<DS>>::CTX: Send + Sync,
     {
-        let peer = match self.inner.upstream_peer(session, ctx).await {
+        let mut peer = match self.inner.upstream_peer(session, ctx).await {
             Ok(p) => p,
             Err(e) => return (false, Some(e)),
         };
 
-        let client_session = self.client_upstream.get_http_session(&*peer).await;
+        // This request was downgraded by this peer, so retry it over HTTP/1.1 only. Other pooled
+        // h2 connections to the peer are left for requests that work over h2, but they would
+        // reset this request again.
+        if h1_retry.contains(&peer.reuse_hash())
+            && peer
+                .get_alpn()
+                .is_none_or(|alpn| alpn.get_min_http_version() == 1)
+        {
+            peer.options.set_http_version(1, 1);
+        }
+
+        // A request that waits under connection admission, which the peer opts in to, stops
+        // waiting once its client has gone, rather than sending a request nobody waits for. With
+        // caching enabled, a cache fill can still come of the attempt, so the request goes on
+        // without its client, as it would without admission. Dropping the wait passes on any
+        // connection handed to it.
+        let watch_client = !session.cache.enabled() && admission_applies(&*peer);
+        let connect = self.client_upstream.get_http_session(&*peer);
+        let client_session = if watch_client {
+            tokio::select! {
+                biased;
+                gone = session.wait_downstream_gone() => {
+                    let e = Error::explain(
+                        ConnectionClosed,
+                        format!("downstream gone ({gone:?}) while waiting for a connection"),
+                    );
+                    return (false, Some(e.into_down()));
+                }
+                connected = connect => connected,
+            }
+        } else {
+            connect.await
+        };
         match client_session {
             Ok((client_session, client_reused)) => {
                 let (server_reused, error) = match client_session {
@@ -479,10 +520,6 @@ where
                         let (server_reused, mut error) = self
                             .proxy_to_h2_upstream(session, &mut h2, client_reused, &peer, ctx)
                             .await;
-                        let session = ClientSession::H2(h2);
-                        self.client_upstream
-                            .release_http_session(session, &*peer, peer.idle_timeout())
-                            .await;
 
                         if let Some(e) = error.as_mut() {
                             // try to downgrade if A. origin says so or B. origin sends an invalid
@@ -492,9 +529,19 @@ where
                                     .get_alpn()
                                     .is_none_or(|alpn| alpn.get_min_http_version() == 1)
                                 {
-                                    // Add the peer to prefer h1 so that all following requests
+                                    // Add the peer to prefer h1 so that new connections to it
                                     // will use h1
                                     self.client_upstream.prefer_h1(&*peer);
+                                    // The connector reuses a pooled h2 connection before it
+                                    // consults the h1 preference, and a stream reset leaves this
+                                    // connection usable, so take it out of the pool.
+                                    h2.conn.mark_shutdown();
+                                    // Other pooled h2 connections to the peer are still picked
+                                    // first, so make this request's retries skip h2 entirely.
+                                    let hash = peer.reuse_hash();
+                                    if !h1_retry.contains(&hash) {
+                                        h1_retry.push(hash);
+                                    }
                                 } else {
                                     // the peer doesn't allow downgrading to h1 (e.g. gRPC)
                                     e.retry = false.into();
@@ -502,41 +549,59 @@ where
                             }
                         }
 
-                        (server_reused, error)
-                    }
-                    ClientSession::Custom(mut c) => {
-                        let mut request_write_attempted = false;
-                        let (server_reused, error) = self
-                            .proxy_to_custom_upstream(
-                                session,
-                                &mut c,
-                                client_reused,
-                                &peer,
-                                ctx,
-                                &mut request_write_attempted,
-                            )
-                            .await;
-                        if request_write_attempted
-                            && error.as_ref().is_some_and(|e| {
-                                session.downstream_abandoned_during_cache_fill()
-                                    || session.is_cache_fill_cancellation(e)
-                            })
-                        {
-                            // Once the downstream is abandoned, the attempt can stop reading
-                            // mid-response, where a connected request would have read on, and
-                            // leave the session with no signal of where it left off, so it must
-                            // not be reused. Abandon before releasing rather than skipping
-                            // release outright, so the connector's own bookkeeping still runs.
-                            // Once its request header is written, any other failed attempt is
-                            // already abandoned by `proxy_to_custom_upstream`, so widening this
-                            // condition would abandon that session twice.
-                            c.abandon("proxy attempt failed").await;
-                        }
-                        let session = ClientSession::Custom(c);
+                        let session = ClientSession::H2(h2);
                         self.client_upstream
                             .release_http_session(session, &*peer, peer.idle_timeout())
                             .await;
+
                         (server_reused, error)
+                    }
+                    ClientSession::Custom(mut c) => {
+                        use pingora_core::protocols::http::custom::client::RequestDriver;
+                        // Every use of `c`, through release, must finish inside `run`: once
+                        // the driver is taken, the session's transport work only progresses
+                        // while this future is polled. A path that cannot keep that should
+                        // not take the driver.
+                        let driver = c.take_request_driver();
+                        let session = &mut *session;
+                        let ctx = &mut *ctx;
+                        let peer = &*peer;
+                        driver
+                            .run(async move {
+                                let mut request_write_attempted = false;
+                                let (server_reused, error) = self
+                                    .proxy_to_custom_upstream(
+                                        session,
+                                        &mut c,
+                                        client_reused,
+                                        peer,
+                                        ctx,
+                                        &mut request_write_attempted,
+                                    )
+                                    .await;
+                                if request_write_attempted
+                                    && error.as_ref().is_some_and(|e| {
+                                        session.downstream_abandoned_during_cache_fill()
+                                            || session.is_cache_fill_cancellation(e)
+                                    })
+                                {
+                                    // Once the downstream is abandoned, the attempt can stop reading
+                                    // mid-response, where a connected request would have read on, and
+                                    // leave the session with no signal of where it left off, so it must
+                                    // not be reused. Abandon before releasing rather than skipping
+                                    // release outright, so the connector's own bookkeeping still runs.
+                                    // Once its request header is written, any other failed attempt is
+                                    // already abandoned by `proxy_to_custom_upstream`, so widening this
+                                    // condition would abandon that session twice.
+                                    c.abandon("proxy attempt failed").await;
+                                }
+                                let session = ClientSession::Custom(c);
+                                self.client_upstream
+                                    .release_http_session(session, peer, peer.idle_timeout())
+                                    .await;
+                                (server_reused, error)
+                            })
+                            .await
                     }
                 };
                 (
@@ -1628,11 +1693,14 @@ where
 
         let mut server_reuse = false;
         let mut proxy_error: Option<Box<Error>> = None;
+        let mut h1_retry: Vec<u64> = Vec::new();
 
         while retries < self.max_retries {
             retries += 1;
 
-            let (reuse, e) = self.proxy_to_upstream(&mut session, &mut ctx).await;
+            let (reuse, e) = self
+                .proxy_to_upstream(&mut session, &mut ctx, &mut h1_retry)
+                .await;
             server_reuse = reuse;
 
             match e {
@@ -3724,8 +3792,21 @@ mod tests {
     /// client is gone.
     mod downstream_gone_hooks {
         use super::*;
-        use tokio::io::AsyncWriteExt;
-        use tokio::net::{TcpListener, UnixStream};
+        use pingora_cache::trace::Span;
+        use pingora_cache::{CacheKey, CacheMeta, MemCache, RespCacheable, Storage};
+        use pingora_core::connectors::{ConnectAdmission, L4Connect};
+        use pingora_core::protocols::l4::socket::SocketAddr;
+        use pingora_error::ErrorType;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream, UnixStream};
+
+        /// The cache of [`Upstream::Caching`], which only one test uses.
+        static FILL_CACHE: Lazy<MemCache> = Lazy::new(MemCache::new);
+
+        fn fill_cache_key() -> CacheKey {
+            CacheKey::new("/admission-fill", "")
+        }
 
         #[derive(Clone, Copy)]
         enum Leave {
@@ -3733,6 +3814,9 @@ mod tests {
             BeforeRequest,
             /// In the first `upstream_peer` call, after its check. The first attempt then fails.
             InUpstreamPeer,
+            /// When the first connect under admission starts its dial, which never finishes, except
+            /// that it connects to [`Upstream::Caching`] a little later.
+            WhileWaiting,
         }
 
         #[derive(Clone, Copy)]
@@ -3741,6 +3825,23 @@ mod tests {
             Refusing,
             /// The connect succeeds, then the upstream closes the connection.
             Closing,
+            /// The request enables caching on [`FILL_CACHE`], and the upstream sends a response
+            /// that the request caches.
+            Caching,
+        }
+
+        /// Whether the peer sets connection admission, so each attempt waits for its connection.
+        #[derive(Clone, Copy)]
+        enum Admission {
+            Off,
+            On,
+        }
+
+        /// The answer of `should_handle_downstream_abandonment`.
+        #[derive(Clone, Copy)]
+        enum Abandonment {
+            Ignored,
+            Handled,
         }
 
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3752,15 +3853,49 @@ mod tests {
 
         struct HookProxy {
             peer: HttpPeer,
-            client: Mutex<Option<UnixStream>>,
+            client: Arc<Mutex<Option<UnixStream>>>,
             leave: Leave,
+            handles_abandonment: bool,
+            caching: bool,
             calls: Mutex<Calls>,
+            connect_errors: Mutex<Vec<ErrorType>>,
         }
 
         #[async_trait]
         impl ProxyHttp for HookProxy {
             type CTX = ();
             fn new_ctx(&self) {}
+
+            fn should_handle_downstream_abandonment(&self, _session: &Session, _ctx: &()) -> bool {
+                self.handles_abandonment
+            }
+
+            fn request_cache_filter(&self, session: &mut Session, _ctx: &mut ()) -> Result<()> {
+                if self.caching {
+                    session.cache.enable(&*FILL_CACHE, None, None, None, None);
+                }
+                Ok(())
+            }
+
+            fn cache_key_callback(&self, _session: &Session, _ctx: &mut ()) -> Result<CacheKey> {
+                Ok(fill_cache_key())
+            }
+
+            fn response_cache_filter(
+                &self,
+                _session: &Session,
+                response: &ResponseHeader,
+                _ctx: &mut (),
+            ) -> Result<RespCacheable> {
+                let now = std::time::SystemTime::now();
+                Ok(RespCacheable::Cacheable(CacheMeta::new(
+                    now + Duration::from_secs(60),
+                    now,
+                    0,
+                    0,
+                    response.clone(),
+                )))
+            }
 
             async fn upstream_peer(
                 &self,
@@ -3786,6 +3921,7 @@ mod tests {
                 mut e: Box<Error>,
             ) -> Box<Error> {
                 self.calls.lock().unwrap().fail_to_connect += 1;
+                self.connect_errors.lock().unwrap().push(e.etype().clone());
                 // This app retries connect failures, which are not retryable by default.
                 e.set_retry(true);
                 e
@@ -3807,7 +3943,49 @@ mod tests {
             }
         }
 
+        /// A dial that lets the client go, then never finishes, or with `connects`, connects a
+        /// little later.
+        #[derive(Debug)]
+        struct LeavingDial {
+            client: Arc<Mutex<Option<UnixStream>>>,
+            dials: Arc<AtomicUsize>,
+            connects: bool,
+        }
+
+        #[async_trait]
+        impl L4Connect for LeavingDial {
+            async fn connect(&self, addr: &SocketAddr) -> Result<L4Stream> {
+                self.dials.fetch_add(1, Ordering::Relaxed);
+                self.client.lock().unwrap().take();
+                if !self.connects {
+                    return std::future::pending().await;
+                }
+                // Long enough for a wait that watches the client to see it leave first.
+                time::sleep(Duration::from_millis(50)).await;
+                let stream = TcpStream::connect(addr.as_inet().unwrap()).await.unwrap();
+                Ok(L4Stream::from(stream))
+            }
+        }
+
         async fn run(leave: Leave, upstream: Upstream) -> Calls {
+            run_with(leave, upstream, Admission::Off, Abandonment::Ignored, ENDS)
+                .await
+                .expect("the request ends")
+                .0
+        }
+
+        /// How long a request that is expected to end may take.
+        const ENDS: Duration = Duration::from_secs(5);
+
+        /// Also returns the error type of each failed connect, or `None` if the request has not
+        /// ended within `limit`.
+        async fn run_with(
+            leave: Leave,
+            upstream: Upstream,
+            admission: Admission,
+            abandonment: Abandonment,
+            limit: Duration,
+        ) -> Option<(Calls, Vec<ErrorType>)> {
             let (server, mut client) = UnixStream::pair().unwrap();
             client
                 .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
@@ -3815,9 +3993,9 @@ mod tests {
                 .unwrap();
             let mut session = Session::new_h1(Box::new(L4Stream::from(server)));
             session.read_request().await.unwrap();
-            let mut client = Some(client);
+            let client = Arc::new(Mutex::new(Some(client)));
             if matches!(leave, Leave::BeforeRequest) {
-                client.take();
+                client.lock().unwrap().take();
                 tokio::task::yield_now().await;
             }
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3832,22 +4010,147 @@ mod tests {
                         }
                     });
                 }
+                Upstream::Caching => {
+                    tokio::spawn(async move {
+                        while let Ok((mut stream, _)) = listener.accept().await {
+                            let mut request = Vec::new();
+                            let mut buf = [0; 1024];
+                            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                let n = stream.read(&mut buf).await.unwrap();
+                                assert_ne!(n, 0, "the request header is incomplete");
+                                request.extend_from_slice(&buf[..n]);
+                            }
+                            stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                                .await
+                                .unwrap();
+                        }
+                    });
+                }
+            }
+            let mut peer = HttpPeer::new(addr, false, String::new()).unwrap();
+            if matches!(admission, Admission::On) {
+                peer.options.connect_admission = Some(ConnectAdmission::default());
+            }
+            let dials = Arc::new(AtomicUsize::new(0));
+            if matches!(leave, Leave::WhileWaiting) {
+                peer.options.custom_l4 = Some(Arc::new(LeavingDial {
+                    client: client.clone(),
+                    dials: dials.clone(),
+                    connects: matches!(upstream, Upstream::Caching),
+                }));
             }
             let proxy = Arc::new(HttpProxy::new(
                 HookProxy {
-                    peer: HttpPeer::new(addr, false, String::new()).unwrap(),
-                    client: Mutex::new(client),
+                    peer,
+                    client,
                     leave,
+                    handles_abandonment: matches!(abandonment, Abandonment::Handled),
+                    caching: matches!(upstream, Upstream::Caching),
                     calls: Mutex::default(),
+                    connect_errors: Mutex::default(),
                 },
                 Arc::new(ServerConf {
                     max_retries: 3,
                     ..ServerConf::default()
                 }),
             ));
-            proxy.process_request(session, ()).await;
+            let ended = time::timeout(limit, proxy.process_request(session, ()))
+                .await
+                .is_ok();
+            if matches!(leave, Leave::WhileWaiting) {
+                assert_eq!(dials.load(Ordering::Relaxed), 1);
+            }
             let calls = *proxy.inner.calls.lock().unwrap();
-            calls
+            let connect_errors = proxy.inner.connect_errors.lock().unwrap().clone();
+            ended.then_some((calls, connect_errors))
+        }
+
+        /// A request that waits under connection admission stops waiting when its client leaves,
+        /// without `fail_to_connect` or a retry, while the dial it started goes on. It needs no
+        /// opt-in beyond the peer's.
+        #[tokio::test]
+        async fn admission_stops_waiting_for_a_client_that_leaves() {
+            let (calls, connect_errors) = run_with(
+                Leave::WhileWaiting,
+                Upstream::Closing,
+                Admission::On,
+                Abandonment::Ignored,
+                ENDS,
+            )
+            .await
+            .expect("the request ends");
+            assert_eq!(
+                calls,
+                Calls {
+                    upstream_peer: 1,
+                    fail_to_connect: 0,
+                    error_while_proxy: 0,
+                }
+            );
+            assert_eq!(connect_errors, []);
+        }
+
+        /// A connect to a peer without connection admission is not raced against the client:
+        /// dropping it could close a connection in the middle of its handshake. The request
+        /// keeps waiting for its connection after its client leaves.
+        #[tokio::test]
+        async fn connect_without_admission_does_not_watch_the_client() {
+            let ended = run_with(
+                Leave::WhileWaiting,
+                Upstream::Closing,
+                Admission::Off,
+                Abandonment::Handled,
+                Duration::from_millis(300),
+            )
+            .await;
+            assert!(ended.is_none(), "the request ended: {ended:?}");
+        }
+
+        /// With caching enabled, a request keeps waiting after its client leaves, since a cache
+        /// fill can still come of it, and with downstream abandonment handling the fill completes
+        /// without the client.
+        #[tokio::test]
+        async fn admission_keeps_waiting_for_a_cache_fill() {
+            let (calls, connect_errors) = run_with(
+                Leave::WhileWaiting,
+                Upstream::Caching,
+                Admission::On,
+                Abandonment::Handled,
+                ENDS,
+            )
+            .await
+            .expect("the request ends");
+            assert_eq!(calls.upstream_peer, 1);
+            assert_eq!(calls.fail_to_connect, 0);
+            assert_eq!(connect_errors, []);
+            let cached = FILL_CACHE
+                .lookup(&fill_cache_key(), &Span::inactive().handle())
+                .await
+                .unwrap();
+            assert!(cached.is_some(), "the response was not cached");
+        }
+
+        #[tokio::test]
+        async fn admission_sends_the_request_of_a_client_that_stays() {
+            let (calls, connect_errors) = run_with(
+                Leave::Never,
+                Upstream::Closing,
+                Admission::On,
+                Abandonment::Handled,
+                ENDS,
+            )
+            .await
+            .expect("the request ends");
+            assert_eq!(
+                calls,
+                Calls {
+                    upstream_peer: 3,
+                    fail_to_connect: 0,
+                    error_while_proxy: 3,
+                }
+            );
+            assert_eq!(connect_errors, []);
         }
 
         #[tokio::test]

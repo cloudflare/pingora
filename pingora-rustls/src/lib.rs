@@ -36,13 +36,13 @@ pub use rustls::{
     SignatureScheme, Stream,
 };
 
-/// Install the default `ring` CryptoProvider for rustls.
+/// Install the default `aws-lc-rs` CryptoProvider for rustls.
 ///
-/// rustls 0.23+ requires an explicit provider. This function installs `ring`
+/// rustls 0.23+ requires an explicit provider. This function installs `aws-lc-rs`
 /// as the process-level default. Safe to call multiple times — subsequent
 /// calls are no-ops.
 pub fn install_default_crypto_provider() {
-    let _ = CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider());
 }
 pub use rustls_native_certs::load_native_certs;
 use rustls_pemfile::Item;
@@ -186,6 +186,6 @@ pub fn load_pem_file_private_key(path: &String) -> Result<Vec<u8>> {
 }
 
 pub fn hash_certificate(cert: &CertificateDer) -> Vec<u8> {
-    let hash = ring::digest::digest(&ring::digest::SHA256, cert.as_ref());
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.as_ref());
     hash.as_ref().to_vec()
 }

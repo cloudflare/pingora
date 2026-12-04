@@ -28,6 +28,23 @@ pub mod custom;
 pub mod v1;
 pub mod v2;
 
+/// Whether [`Connector::get_http_session`] can wait for a connection to `peer` under [connection
+/// admission](crate::connectors::admission): the peer sets
+/// [`PeerOptions::connect_admission`](crate::upstreams::peer::PeerOptions::connect_admission),
+/// allows only HTTP/1 and does not use a custom ALPN.
+///
+/// Such a connect can be dropped, for example once the client it serves has gone: the dials run
+/// in their own tasks, and a dropped waiter passes on any connection handed to it. Only a pooled
+/// connection that it was taking from the idle pool before it queued is closed. Dropping a connect
+/// without admission can close a connection in the middle of its handshake.
+pub fn admission_applies<P: Peer>(peer: &P) -> bool {
+    peer.get_peer_options().is_some_and(|o| {
+        o.connect_admission.is_some()
+            && !matches!(o.alpn, ALPN::Custom(_))
+            && o.alpn.get_max_http_version() == 1
+    })
+}
+
 pub struct Connector<C = ()>
 where
     C: custom::Connector,
@@ -146,6 +163,11 @@ where
     }
 
     /// Tell the connector to always send h1 for ALPN for the given peer in the future.
+    ///
+    /// The preference applies to every peer with the same [`Peer::reuse_hash`]. An
+    /// [`HttpPeer`](crate::upstreams::peer::HttpPeer) whose ALPN allows a different minimum HTTP
+    /// version has a different reuse hash, so it keeps its own preference: preferring h1 for a
+    /// peer that allows HTTP/1.1 leaves an HTTP/2-only peer on HTTP/2.
     pub fn prefer_h1(&self, peer: &impl Peer) {
         self.h2.prefer_h1(peer);
     }
@@ -181,6 +203,25 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::sleep;
+
+    #[test]
+    fn admission_applies_only_to_http1_only_peers() {
+        use crate::connectors::admission::ConnectAdmission;
+        let peer_with = |alpn: ALPN, admission: bool| {
+            let mut peer = HttpPeer::new(("127.0.0.1", 80), false, String::new()).unwrap();
+            peer.options.alpn = alpn;
+            if admission {
+                peer.options.connect_admission = Some(ConnectAdmission::default());
+            }
+            peer
+        };
+        assert!(admission_applies(&peer_with(ALPN::H1, true)));
+        assert!(!admission_applies(&peer_with(ALPN::H1, false)));
+        assert!(!admission_applies(&peer_with(ALPN::H2, true)));
+        assert!(!admission_applies(&peer_with(ALPN::H2H1, true)));
+        let custom = ALPN::Custom(CustomALPN::new(b"custom".to_vec()));
+        assert!(!admission_applies(&peer_with(custom, true)));
+    }
 
     async fn get_http(http: &mut Http1Session, expected_status: u16) {
         let mut req = Box::new(RequestHeader::build("GET", b"/", None).unwrap());
@@ -297,11 +338,56 @@ mod tests {
         }
         connector.release_http_session(h1, &peer, None).await;
 
-        peer.options.set_http_version(2, 2);
-        let (mut h1, reused) = connector.get_http_session(&peer).await.unwrap();
-        // reused this time
-        assert!(reused);
+        // The preference learned on the peer that allows h1 does not apply to an h2-only peer: it
+        // has its own reuse hash, so it dials h2 instead of reusing the pooled h1.
+        let mut h2_only = peer.clone();
+        h2_only.options.set_http_version(2, 2);
+        // One stream per connection, so the h2 connection is never pooled and the h1 request below
+        // cannot be handed it.
+        h2_only.options.max_h2_streams = 1;
+        let (h2, reused) = connector.get_http_session(&h2_only).await.unwrap();
+        assert!(!reused);
+        match &h2 {
+            HttpSession::H1(_) => panic!("expect h2"),
+            HttpSession::H2(_) => {}
+            HttpSession::Custom(_) => panic!("expect h2"),
+        }
+        drop(h2);
+
+        // Preferring h1 for the h2-only peer itself still applies.
+        connector.prefer_h1(&h2_only);
+        let (mut h1, reused) = connector.get_http_session(&h2_only).await.unwrap();
+        assert!(!reused);
         match &mut h1 {
+            HttpSession::H1(_) => {}
+            HttpSession::H2(_) => panic!("expect h1"),
+            HttpSession::Custom(_) => panic!("expect h1"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_h2_only_connection_not_reused_by_peer_preferring_h1() {
+        let connector = Connector::new(None);
+        let mut h2_or_h1 = HttpPeer::new(("1.1.1.1", 443), true, "one.one.one.one".into()).unwrap();
+        h2_or_h1.options.set_http_version(2, 1);
+        let mut h2_only = h2_or_h1.clone();
+        h2_only.options.set_http_version(2, 2);
+        connector.prefer_h1(&h2_or_h1);
+
+        // The h2-only peer still dials h2, and its connection goes back to the pool.
+        let (h2, reused) = connector.get_http_session(&h2_only).await.unwrap();
+        assert!(!reused);
+        match &h2 {
+            HttpSession::H1(_) => panic!("expect h2"),
+            HttpSession::H2(_) => {}
+            HttpSession::Custom(_) => panic!("expect h2"),
+        }
+        connector.release_http_session(h2, &h2_only, None).await;
+
+        // The peer that prefers h1 is not handed that h2 connection: it dials h1.
+        let (h1, reused) = connector.get_http_session(&h2_or_h1).await.unwrap();
+        assert!(!reused);
+        match &h1 {
             HttpSession::H1(_) => {}
             HttpSession::H2(_) => panic!("expect h1"),
             HttpSession::Custom(_) => panic!("expect h1"),

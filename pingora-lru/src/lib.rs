@@ -497,7 +497,8 @@ impl<T, const N: usize> Lru<T, N> {
     /// [`Self::evict_shard`].
     fn evict_shard_at(&self, shard: usize) -> Option<(T, usize)> {
         assert!(shard < N);
-        let evicted = self.units[shard].write().evict();
+        let mut unit = self.units[shard].write();
+        let evicted = unit.evict();
         if let Some((_, weight)) = evicted.as_ref() {
             self.weight.fetch_sub(*weight, Ordering::Relaxed);
             self.decr_count(shard);
@@ -594,7 +595,8 @@ impl<T, const N: usize> Lru<T, N> {
     /// Remove the given asset.
     pub fn remove(&self, key: u64) -> Option<(T, usize)> {
         let shard = get_shard(key, N);
-        let removed = self.units[shard].write().remove(key);
+        let mut unit = self.units[shard].write();
+        let removed = unit.remove(key);
         if let Some((_, weight)) = removed.as_ref() {
             self.weight.fetch_sub(*weight, Ordering::Relaxed);
             self.decr_count(shard);
@@ -699,7 +701,8 @@ impl<T, const N: usize> Lru<T, N> {
     /// Useful to recreate an LRU in most-to-least order
     pub fn insert_tail(&self, key: u64, data: T, weight: usize) -> bool {
         let shard = get_shard(key, N);
-        if self.units[shard].write().insert_tail(key, data, weight) {
+        let mut unit = self.units[shard].write();
+        if unit.insert_tail(key, data, weight) {
             self.weight.fetch_add(weight, Ordering::Relaxed);
             self.incr_count(shard);
             true
@@ -806,6 +809,45 @@ impl<T, const N: usize> Lru<T, N> {
         if let Some(unit) = self.units.get(shard) {
             unit.write().reserve(additional);
         }
+    }
+
+    /// Drop every entry and release the memory each shard holds, for an owner
+    /// that no longer needs the index, for example after persisting it on the
+    /// way to shutdown.
+    ///
+    /// Each shard's storage is swapped for an empty one with no capacity under
+    /// that shard's write lock, and the old storage is freed after the lock is
+    /// released. This is not eviction: no entry is handed back, and
+    /// [`Self::evicted_weight`] and [`Self::evicted_len`] do not change. The
+    /// weight limit and watermark are kept, and the [Lru] stays usable: an entry
+    /// admitted into a shard after that shard is unloaded is kept and counted.
+    ///
+    /// The entries are freed on the calling thread, one shard at a time. With
+    /// tens of millions of entries that takes seconds, so an async caller should
+    /// run this on a blocking thread rather than on its runtime.
+    ///
+    /// Returns the number of entries and the total weight dropped.
+    pub fn unload(&self) -> (usize, usize) {
+        let mut dropped_len = 0;
+        let mut dropped_weight = 0;
+        for (shard, unit) in self.units.iter().enumerate() {
+            let unloaded = {
+                let mut unit = unit.write();
+                let unloaded = std::mem::replace(&mut *unit, LruUnit::with_capacity(0));
+                let len = unloaded.lookup_table.len();
+                // Under the shard lock, like every other count change.
+                self.len.fetch_sub(len, Ordering::Relaxed);
+                self.shard_lens[shard].fetch_sub(len, Ordering::Relaxed);
+                self.weight
+                    .fetch_sub(unloaded.used_weight, Ordering::Relaxed);
+                unloaded
+            };
+            dropped_len += unloaded.lookup_table.len();
+            dropped_weight += unloaded.used_weight;
+            // Free the entries outside the lock.
+            drop(unloaded);
+        }
+        (dropped_len, dropped_weight)
     }
 
     /// Capacity of a shard's ordering list (backing node storage).
@@ -1261,6 +1303,60 @@ mod test_lru {
 
         // Out-of-range shard is a no-op, not a panic.
         lru.reserve_shard(99, 100);
+    }
+
+    #[test]
+    fn unload_frees_every_shard_and_evicts_nothing() {
+        use std::sync::Arc;
+
+        // Each entry holds a clone of `alive`, so its strong count shows how
+        // many entries are still allocated somewhere.
+        let alive = Arc::new(());
+        let lru = Lru::<Arc<()>, 2>::with_capacity_and_watermark(1000, 64, Some(500));
+        for key in 0..100u64 {
+            lru.admit(key, alive.clone(), 3);
+        }
+        // Over the weight limit, so a victim would be due if unload evicted.
+        lru.set_weight_limit(10);
+        assert_eq!((lru.len(), lru.weight()), (100, 300));
+        assert!(lru.shard_capacity(0) >= 50 && lru.shard_lookup_capacity(1) >= 50);
+
+        assert_eq!(lru.unload(), (100, 300));
+
+        assert_eq!(Arc::strong_count(&alive), 1, "every entry was freed");
+        assert_eq!((lru.len(), lru.weight()), (0, 0));
+        for shard in 0..2 {
+            assert_eq!(lru.shard_len(shard), 0);
+            assert_eq!(lru.shard_weight(shard), 0);
+            assert_eq!(lru.shard_capacity(shard), 0, "shard {shard} list storage");
+            assert_eq!(lru.shard_lookup_capacity(shard), 0, "shard {shard} table");
+        }
+        assert_eq!((lru.evicted_len(), lru.evicted_weight()), (0, 0));
+        assert_eq!(lru.weight_limit(), 10);
+        assert!(lru.evict_to_limit().is_empty());
+
+        // An unloaded Lru is empty, not broken.
+        assert_eq!(lru.unload(), (0, 0));
+        lru.admit(7, alive.clone(), 4);
+        assert_eq!((lru.len(), lru.weight(), lru.shard_len(1)), (1, 4, 1));
+        assert_eq!(lru.peek_weight(7), Some(4));
+    }
+
+    #[test]
+    fn unload_frees_entries_outside_the_shard_lock() {
+        use std::sync::LazyLock;
+        static LRU: LazyLock<Lru<Probe, 1>> = LazyLock::new(|| Lru::with_capacity(100, 4));
+        struct Probe;
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                assert!(
+                    LRU.units[0].try_write().is_some(),
+                    "freed under the shard lock"
+                );
+            }
+        }
+        LRU.admit(1, Probe, 1);
+        assert_eq!(LRU.unload(), (1, 1));
     }
 
     #[test]
@@ -2249,6 +2345,75 @@ mod test_lru {
 
         // out-of-bounds returns None
         assert!(lru.peek_lru(999).is_none());
+    }
+
+    /// Stores `true` in the flag when dropped.
+    struct SetOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Run `round` for keys `0..ROUNDS` on one thread while another takes the
+    /// only shard's write lock again and again, and return how often the lock
+    /// holder saw a count that differs from what the shard holds.
+    ///
+    /// The observer blocks on the lock, so the round's unlock has to wake it,
+    /// and a count updated after that unlock is still pending when the
+    /// observer looks. The window is narrow: in a debug build, 20,000 rounds
+    /// missed a reverted fix in up to half the runs.
+    fn count_mismatches_under_lock(round: impl Fn(&Lru<u64, 1>, u64) + Sync) -> usize {
+        const ROUNDS: u64 = 200_000;
+        let lru = Lru::<u64, 1>::with_capacity(usize::MAX, 16);
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                // Set `done` even if a round panics, so the observer stops and
+                // the scope passes the panic on instead of spinning forever.
+                let _done = SetOnDrop(&done);
+                for key in 0..ROUNDS {
+                    round(&lru, key);
+                }
+            });
+            let mut mismatches = 0;
+            while !done.load(Ordering::Acquire) {
+                let unit = lru.units[0].write();
+                let held = (unit.lookup_table.len(), unit.used_weight);
+                if (lru.shard_len(0), lru.len(), lru.weight()) != (held.0, held.0, held.1) {
+                    mismatches += 1;
+                }
+            }
+            mismatches
+        })
+    }
+
+    #[test]
+    fn insert_tail_counts_under_the_shard_lock() {
+        let mismatches = count_mismatches_under_lock(|lru, key| {
+            assert!(lru.insert_tail(key, key, 1));
+            assert!(lru.remove_if(key, |_| true).is_some());
+        });
+        assert_eq!(mismatches, 0);
+    }
+
+    #[test]
+    fn remove_counts_under_the_shard_lock() {
+        let mismatches = count_mismatches_under_lock(|lru, key| {
+            lru.admit(key, key, 1);
+            assert!(lru.remove(key).is_some());
+        });
+        assert_eq!(mismatches, 0);
+    }
+
+    #[test]
+    fn evict_shard_counts_under_the_shard_lock() {
+        let mismatches = count_mismatches_under_lock(|lru, key| {
+            lru.admit(key, key, 1);
+            assert!(lru.evict_shard(key).is_some());
+        });
+        assert_eq!(mismatches, 0);
     }
 }
 

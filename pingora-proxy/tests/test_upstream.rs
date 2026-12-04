@@ -2435,6 +2435,184 @@ async fn test_head_with_100_continue() {
     assert!(body.is_empty(), "HEAD response should have no body");
 }
 
+/// An origin that resets an h2 stream with `HTTP_1_1_REQUIRED` keeps the connection open. The
+/// retry and later requests must go to it over HTTP/1.1 instead of reusing that h2 connection.
+#[cfg(feature = "any_tls")]
+#[tokio::test]
+async fn test_h2_downgrade_retries_over_h1() {
+    use utils::server_utils::h2_downgrade_events;
+
+    init();
+    let client = reqwest::Client::new();
+    let get = || {
+        client
+            .get("http://127.0.0.1:6149/single")
+            .header("x-port", "6155")
+            .header("sni", "openrusty.org")
+            .header("x-h2", "fallback")
+            .send()
+    };
+
+    let res = get().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(res.text().await.unwrap(), "ok");
+    assert_eq!(h2_downgrade_events("single", "reset"), 1);
+
+    let res = get().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("single", "reset"), 1);
+}
+
+/// Sends `count` concurrent requests for `/<segment>/h2ok`, which the origin holds briefly, so
+/// that each opens its own h2 connection (one stream per connection by default) and all of them
+/// get pooled.
+#[cfg(feature = "any_tls")]
+async fn pool_h2_connections(client: &reqwest::Client, segment: &str, sni: &str, count: usize) {
+    let responses = futures::future::join_all((0..count).map(|_| {
+        client
+            .get(format!("http://127.0.0.1:6149/{segment}/h2ok"))
+            .header("x-port", "6155")
+            .header("sni", sni)
+            .header("x-h2", "fallback")
+            .send()
+    }))
+    .await;
+    for res in responses {
+        let res = res.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["x-origin-proto"], "h2");
+    }
+}
+
+/// With several h2 connections to the origin pooled, a downgraded request still pays a single
+/// reset: its retry goes straight to HTTP/1.1 instead of trying each pooled h2 connection, and
+/// the other pooled connections keep serving requests that work over h2.
+#[cfg(feature = "any_tls")]
+#[tokio::test]
+async fn test_h2_downgrade_retries_over_h1_with_pooled_h2() {
+    use utils::server_utils::h2_downgrade_events;
+
+    init();
+    let client = reqwest::Client::new();
+    // A separate SNI gives this test its own pool and h1 preference.
+    let sni = "pool.openrusty.org";
+    let get = |path: &str| {
+        client
+            .get(format!("http://127.0.0.1:6149{path}"))
+            .header("x-port", "6155")
+            .header("sni", sni)
+            .header("x-h2", "fallback")
+            .send()
+    };
+
+    pool_h2_connections(&client, "pool", sni, 3).await;
+
+    let res = get("/pool").await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("pool", "reset"), 1);
+
+    // The connections that were not reset are still pooled and still used for h2.
+    let res = get("/pool/h2ok").await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h2");
+}
+
+/// When the retries of one request alternate between peers, each peer that downgraded the
+/// request is retried over HTTP/1.1, so the request pays one reset per peer, not one per pooled
+/// h2 connection.
+#[cfg(feature = "any_tls")]
+#[tokio::test]
+async fn test_h2_downgrade_retries_over_h1_with_alternating_peers() {
+    use utils::server_utils::h2_downgrade_events;
+
+    init();
+    let client = reqwest::Client::new();
+    // Different SNIs make different peers, each with its own pool and h1 preference.
+    let (a, b) = ("rotate-a.openrusty.org", "rotate-b.openrusty.org");
+    pool_h2_connections(&client, "rotate", a, 3).await;
+    pool_h2_connections(&client, "rotate", b, 3).await;
+
+    let res = client
+        .get("http://127.0.0.1:6149/rotate")
+        .header("x-port", "6155")
+        .header("x-sni-rotate", format!("{a},{b}"))
+        .header("x-h2", "fallback")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("rotate", "reset"), 2);
+}
+
+/// A downgrade on an h2 connection that carries other streams takes the connection out of reuse
+/// but lets those streams finish.
+#[cfg(feature = "any_tls")]
+#[tokio::test]
+async fn test_h2_downgrade_on_multiplexed_connection_keeps_other_streams() {
+    use utils::server_utils::h2_downgrade_events;
+
+    init();
+    let client = reqwest::Client::new();
+    let get = |path: &str| {
+        client
+            .get(format!("http://127.0.0.1:6149{path}"))
+            .header("x-port", "6155")
+            .header("sni", "multi.openrusty.org")
+            .header("x-h2", "fallback")
+            .header("x-h2-max-streams", "2")
+            .send()
+    };
+
+    // The origin holds this response, so its stream is still open when the next request
+    // arrives and the connection has room for a second stream.
+    let in_flight = tokio::spawn(get("/multi/h2ok"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let res = get("/multi").await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("multi", "reset"), 1);
+    // The reset came on the connection the first request was using.
+    assert_eq!(h2_downgrade_events("multi", "shared"), 1);
+
+    let res = in_flight.await.unwrap().unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h2");
+    assert_eq!(res.text().await.unwrap(), "ok");
+}
+
+/// An origin that sends invalid h2 frames is retried over HTTP/1.1, like one that asks for it.
+#[cfg(feature = "any_tls")]
+#[tokio::test]
+async fn test_invalid_h2_retries_over_h1() {
+    use utils::server_utils::h2_downgrade_events;
+
+    init();
+    let client = reqwest::Client::new();
+    let get = || {
+        client
+            .get("http://127.0.0.1:6149/invalid")
+            .header("x-port", "6156")
+            .header("sni", "invalid.openrusty.org")
+            .header("x-h2", "fallback")
+            .send()
+    };
+
+    let res = get().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("invalid", "invalid"), 1);
+
+    let res = get().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("invalid", "invalid"), 1);
+}
+
 mod test_cache {
     use super::*;
     use std::str::FromStr;
@@ -3188,7 +3366,7 @@ mod test_cache {
         let res = reqwest::get(url).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_miss_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(headers["x-upstream-status"], "200");
         assert_eq!(res.text().await.unwrap(), "hello world");
@@ -3196,12 +3374,12 @@ mod test_cache {
         let res = reqwest::get(url).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_hit_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "hit");
         assert!(headers.get("x-upstream-status").is_none());
         assert_eq!(res.text().await.unwrap(), "hello world");
 
-        assert_eq!(cache_miss_epoch, cache_hit_epoch);
+        assert_eq!(cache_miss_origin_request, cache_hit_origin_request);
 
         sleep(Duration::from_millis(1100)).await; // ttl is 1
 
@@ -3217,8 +3395,8 @@ mod test_cache {
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(headers["x-upstream-status"], "200");
-        let cache_miss_epoch2 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
-        assert!(cache_miss_epoch != cache_miss_epoch2);
+        let cache_miss_origin_request2 = headers["x-origin-request-id"].clone();
+        assert_ne!(cache_miss_origin_request, cache_miss_origin_request2);
         assert_eq!(res.text().await.unwrap(), "hello world");
     }
 
@@ -5373,35 +5551,35 @@ mod test_cache {
         let res = send_vary_req(url, vary_field, "image/png").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_a_miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_a_miss_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         let res = send_vary_req(url, vary_field, "image/png").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_hit_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "hit");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
-        assert_eq!(cache_a_miss_epoch, cache_hit_epoch);
+        assert_eq!(cache_a_miss_origin_request, cache_hit_origin_request);
 
         let res = send_vary_req(url, vary_field, "image/jpeg").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_b_miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_b_miss_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         let res = send_vary_req(url, vary_field, "image/jpeg").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_hit_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "hit");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
-        assert_eq!(cache_b_miss_epoch, cache_hit_epoch);
-        assert!(cache_a_miss_epoch != cache_b_miss_epoch);
+        assert_eq!(cache_b_miss_origin_request, cache_hit_origin_request);
+        assert_ne!(cache_a_miss_origin_request, cache_b_miss_origin_request);
     }
 
     #[tokio::test]
@@ -5459,7 +5637,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch1 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let origin_request1 = headers["x-origin-request-id"].clone();
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Identical request should yield a HIT.
@@ -5475,10 +5653,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Hit when changing a header we don't vary on.
@@ -5494,10 +5669,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Get a secondary variant by changing Accept.
@@ -5513,8 +5685,8 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch2 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
-        assert_ne!(epoch1, epoch2);
+        let origin_request2 = headers["x-origin-request-id"].clone();
+        assert_ne!(origin_request1, origin_request2);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Cache hit on secondary variant.
@@ -5530,10 +5702,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch2,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request2, headers["x-origin-request-id"]);
 
         // Cache hit on primary variant.
         let res = send_vary_req_with_headers(
@@ -5548,10 +5717,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
     }
 
     #[tokio::test]
@@ -5575,7 +5741,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch1 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let origin_request1 = headers["x-origin-request-id"].clone();
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Identical request should yield a HIT.
@@ -5592,10 +5758,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Get a secondary variant by changing Accept.
@@ -5612,8 +5775,8 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch2 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
-        assert_ne!(epoch1, epoch2);
+        let origin_request2 = headers["x-origin-request-id"].clone();
+        assert_ne!(origin_request1, origin_request2);
         assert_eq!(res.text().await.unwrap(), "hello world");
     }
 
@@ -5841,7 +6004,7 @@ mod test_cache {
         let res = send_max_file_size_req(url, 1, Some((1, 4))).await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let epoch1 = headers["x-epoch"].clone();
+        let origin_request1 = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "no-cache");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
@@ -5849,10 +6012,11 @@ mod test_cache {
         let res = send_max_file_size_req(url, 1, Some((1, 4))).await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let epoch2 = headers["x-epoch"].clone();
+        let origin_request2 = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "no-cache");
         assert_eq!(res.text().await.unwrap(), "hello world");
-        assert!(epoch1 != epoch2);
+        // Back-to-back origin fetches can share an x-epoch, so compare request IDs.
+        assert_ne!(origin_request1, origin_request2);
     }
 
     #[tokio::test]
