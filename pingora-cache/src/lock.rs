@@ -158,18 +158,23 @@ impl CacheKeyLock for CacheLock {
     fn release(&self, key: &CacheKey, mut permit: WritePermit, reason: LockStatus) {
         let hash = key.combined_bin();
         let key = u128::from_be_bytes(hash); // endianness doesn't matter
-        if permit.lock.lock_status() == LockStatus::AgeTimeout {
-            // if lock age timed out, then readers are capable of
-            // replacing the lock associated with this permit from the lock table
-            // (see lock() implementation)
-            // keep the lock status as Timeout accordingly when unlocking
-            // (because we aren't removing it from the lock_table)
-            permit.unlock(LockStatus::AgeTimeout);
-        } else if let Some(_lock) = self.lock_table.write(key).remove(&key) {
-            permit.unlock(reason);
-        }
-        // these situations above should capture all possible options,
-        // else dangling cache lock may start
+        let mut table = self.lock_table.write(key);
+        let release_status = if permit.lock_status() == LockStatus::AgeTimeout {
+            // Leave an expired entry eligible for replacement by a reader.
+            LockStatus::AgeTimeout
+        } else if let Some(lock) = table.get(&key) {
+            if Arc::ptr_eq(&lock.0, &permit.lock) {
+                table.remove(&key);
+            }
+            reason
+        } else {
+            // Let the permit's drop handle a missing entry.
+            return;
+        };
+
+        // Unlocking can wake waiters synchronously.
+        drop(table);
+        permit.unlock(release_status);
     }
 }
 
@@ -1196,6 +1201,31 @@ mod test {
         if let Locked::Write(permit) = locked3 {
             cache_lock.release(&key1, permit, LockStatus::Done);
         }
+    }
+
+    #[test]
+    fn test_release_keeps_replacement_lock() {
+        let age = Duration::from_secs(30);
+        let cache_lock = CacheLock::new(age);
+        let key = CacheKey::new("a", "1");
+        let Locked::Write(old) = cache_lock.lock(&key, false) else {
+            panic!("expected the initial write permit");
+        };
+        let old_core = old.lock.clone();
+
+        // Keep the old core in Waiting to exercise the removal branch.
+        let hash = u128::from_be_bytes(key.combined_bin());
+        let table = cache_lock.lock_table.get(hash);
+        let replacement = LockCore::new_arc(age, false, Extensions::new());
+        table.write().insert(hash, LockStub(replacement.clone()));
+
+        cache_lock.release(&key, old, LockStatus::Done);
+
+        assert_eq!(old_core.lock_status(), LockStatus::Done);
+        assert!(matches!(
+            table.read().get(&hash),
+            Some(lock) if Arc::ptr_eq(&lock.0, &replacement)
+        ));
     }
 
     #[tokio::test]
