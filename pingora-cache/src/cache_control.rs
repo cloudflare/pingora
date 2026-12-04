@@ -796,7 +796,13 @@ mod tests {
 
     #[test]
     fn test_non_ascii() {
-        let resp = build_response(CACHE_CONTROL, "püblic=💖, max-age=\"💯\"");
+        // HeaderValue's string conversions accept only visible ASCII, so pass the UTF-8 as bytes.
+        let mut resp = response::Builder::new().body(()).unwrap();
+        resp.headers_mut().insert(
+            CACHE_CONTROL,
+            HeaderValue::from_bytes("püblic=💖, max-age=\"💯\"".as_bytes()).unwrap(),
+        );
+        let (resp, _) = resp.into_parts();
         let cc = CacheControl::from_resp_headers(&resp).unwrap();
 
         // Not considered valid registered directive keys / values
