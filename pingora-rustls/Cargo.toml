@@ -33,3 +33,7 @@ tokio-rustls = { version = "0.26.0", default-features = false, features = [
     "tls12",
 ] }
 no_debug = "3.1.0"
+
+[features]
+aws-lc-rs = ["rustls/aws_lc_rs"]
+

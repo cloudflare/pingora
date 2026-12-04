@@ -38,6 +38,10 @@ pub struct TlsSettings {
     client_cert_verifier: Option<Arc<dyn ClientCertVerifier>>,
     callbacks: Option<TlsAcceptCallbacks>,
     offload_threadpool: Option<(usize, usize)>,
+    /// When unset, [`Self::build`] offers TLS 1.2 and TLS 1.3.
+    protocol_versions: Option<Vec<&'static pingora_rustls::SupportedProtocolVersion>>,
+    /// When unset, [`Self::build`] uses the process-default rustls crypto provider.
+    crypto_provider: Option<Arc<pingora_rustls::CryptoProvider>>,
 }
 
 pub struct Acceptor {
@@ -58,8 +62,20 @@ impl TlsSettings {
         // rustls 0.23+ requires an explicit CryptoProvider.
         pingora_rustls::install_default_crypto_provider();
 
-        let builder =
-            ServerConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13]);
+        let versions: &[&'static pingora_rustls::SupportedProtocolVersion] =
+            match self.protocol_versions.as_deref() {
+                Some(versions) => versions,
+                None => &[&version::TLS12, &version::TLS13],
+            };
+        let builder = if let Some(provider) = self.crypto_provider.clone() {
+            ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(versions)
+                .unwrap_or_else(|e| {
+                    panic!("TLS protocol versions are not supported by the crypto provider: {e}")
+                })
+        } else {
+            ServerConfig::builder_with_protocol_versions(versions)
+        };
         let builder = if let Some(verifier) = self.client_cert_verifier {
             builder.with_client_cert_verifier(verifier)
         } else {
@@ -102,6 +118,45 @@ impl TlsSettings {
                 OffloadRuntime::new("downstream TLS offload", shards, threads_per_shard)
             }),
         }
+    }
+
+    /// Choose which TLS protocol versions this listener offers.
+    ///
+    /// When this is not called, the listener offers TLS 1.2 and TLS 1.3, which
+    /// is the existing default.
+    ///
+    /// Pass `&[&version::TLS13]` to offer TLS 1.3 only.
+    pub fn set_protocol_versions(
+        &mut self,
+        versions: &[&'static pingora_rustls::SupportedProtocolVersion],
+    ) {
+        self.protocol_versions = Some(versions.to_vec());
+    }
+
+    /// Use a specific rustls [`CryptoProvider`](pingora_rustls::CryptoProvider)
+    /// for this listener.
+    ///
+    /// When this is not called, the listener uses the process-default provider.
+    /// Pingora installs `ring` as that default, and `ring` does not implement
+    /// post-quantum key exchange.
+    ///
+    /// To offer only a post-quantum key exchange, enable the optional
+    /// `rustls-aws-lc-rs` feature (or `aws-lc-rs` on `pingora-rustls`) and pass
+    /// a provider whose `kx_groups` contains only `X25519MLKEM768`. The
+    /// certificate resolver, ALPN, client-certificate verifier, and handshake
+    /// offload settings are unchanged.
+    ///
+    /// ```ignore
+    /// let mut provider = pingora_rustls::crypto::aws_lc_rs::default_provider();
+    /// provider.kx_groups = vec![
+    ///     pingora_rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    /// ];
+    /// let mut tls = TlsSettings::intermediate(cert_path, key_path)?;
+    /// tls.set_protocol_versions(&[&pingora_rustls::version::TLS13]);
+    /// tls.set_crypto_provider(std::sync::Arc::new(provider));
+    /// ```
+    pub fn set_crypto_provider(&mut self, provider: Arc<pingora_rustls::CryptoProvider>) {
+        self.crypto_provider = Some(provider);
     }
 
     /// Enable HTTP/2 support for this endpoint, which is default off.
@@ -200,6 +255,8 @@ impl TlsSettings {
             client_cert_verifier: None,
             callbacks: None,
             offload_threadpool: None,
+            protocol_versions: None,
+            crypto_provider: None,
         })
     }
 
@@ -220,6 +277,8 @@ impl TlsSettings {
             client_cert_verifier: None,
             callbacks: Some(callbacks),
             offload_threadpool: None,
+            protocol_versions: None,
+            crypto_provider: None,
         })
     }
 }
@@ -336,5 +395,168 @@ mod tests {
             .unwrap();
         let res = client.get(format!("https://{addr}")).send().await.unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::OK);
+    }
+
+    #[derive(Debug)]
+    struct NoVerify;
+
+    impl pingora_rustls::ServerCertVerifier for NoVerify {
+        fn verify_server_cert(
+            &self,
+            _: &pingora_rustls::CertificateDer<'_>,
+            _: &[pingora_rustls::CertificateDer<'_>],
+            _: &pingora_rustls::ServerName<'_>,
+            _: &[u8],
+            _: pingora_rustls::UnixTime,
+        ) -> Result<pingora_rustls::ServerCertVerified, pingora_rustls::RusTlsError> {
+            Ok(pingora_rustls::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &pingora_rustls::CertificateDer<'_>,
+            _: &pingora_rustls::DigitallySignedStruct,
+        ) -> Result<pingora_rustls::HandshakeSignatureValid, pingora_rustls::RusTlsError> {
+            Ok(pingora_rustls::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &pingora_rustls::CertificateDer<'_>,
+            _: &pingora_rustls::DigitallySignedStruct,
+        ) -> Result<pingora_rustls::HandshakeSignatureValid, pingora_rustls::RusTlsError> {
+            Ok(pingora_rustls::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<pingora_rustls::SignatureScheme> {
+            pingora_rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    async fn spawn_tls_server(settings: TlsSettings) -> std::net::SocketAddr {
+        let acceptor = Arc::new(settings.build());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp_stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = Arc::clone(&acceptor);
+                tokio::spawn(async move {
+                    let stream: L4Stream = tcp_stream.into();
+                    let _ = acceptor.tls_handshake(stream).await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn settings_from_test_cert() -> TlsSettings {
+        let cert_path = format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR"));
+        let key_path = format!("{}/tests/keys/key.pem", env!("CARGO_MANIFEST_DIR"));
+        TlsSettings::intermediate(&cert_path, &key_path).unwrap()
+    }
+
+    async fn client_handshake(
+        addr: std::net::SocketAddr,
+        versions: &[&'static pingora_rustls::SupportedProtocolVersion],
+        provider: Option<Arc<pingora_rustls::CryptoProvider>>,
+    ) -> Result<(String, String), String> {
+        let builder = if let Some(provider) = provider {
+            pingora_rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(versions)
+                .map_err(|e| e.to_string())?
+        } else {
+            pingora_rustls::ClientConfig::builder_with_protocol_versions(versions)
+        };
+        let config = builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth();
+        let connector = pingora_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        let server_name = pingora_rustls::ServerName::try_from("localhost").unwrap();
+        let stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (_, conn) = stream.get_ref();
+        let version = format!("{:?}", conn.protocol_version());
+        let group = conn
+            .negotiated_key_exchange_group()
+            .map(|g| format!("{:?}", g.name()))
+            .unwrap_or_else(|| "none".to_string());
+        Ok((version, group))
+    }
+
+    #[tokio::test]
+    async fn default_listener_still_accepts_tls12_and_tls13() {
+        let addr = spawn_tls_server(settings_from_test_cert()).await;
+
+        let (tls12, _) = client_handshake(addr, &[&version::TLS12], None)
+            .await
+            .expect("default listener should accept TLS 1.2");
+        assert!(tls12.contains("TLSv1_2"), "unexpected version {tls12}");
+
+        let (tls13, _) = client_handshake(addr, &[&version::TLS13], None)
+            .await
+            .expect("default listener should accept TLS 1.3");
+        assert!(tls13.contains("TLSv1_3"), "unexpected version {tls13}");
+    }
+
+    #[tokio::test]
+    async fn tls13_only_rejects_tls12() {
+        let mut settings = settings_from_test_cert();
+        settings.set_protocol_versions(&[&version::TLS13]);
+        let addr = spawn_tls_server(settings).await;
+
+        let tls12 = client_handshake(addr, &[&version::TLS12], None).await;
+        assert!(
+            tls12.is_err(),
+            "TLS 1.3-only listener should reject TLS 1.2: {tls12:?}"
+        );
+
+        let (tls13, _) = client_handshake(addr, &[&version::TLS13], None)
+            .await
+            .expect("TLS 1.3-only listener should accept TLS 1.3");
+        assert!(tls13.contains("TLSv1_3"), "unexpected version {tls13}");
+    }
+
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[tokio::test]
+    async fn tls13_and_post_quantum_only() {
+        let mut provider = pingora_rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![pingora_rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        let provider = Arc::new(provider);
+
+        let mut settings = settings_from_test_cert();
+        settings.set_protocol_versions(&[&version::TLS13]);
+        settings.set_crypto_provider(Arc::clone(&provider));
+        let addr = spawn_tls_server(settings).await;
+
+        let (version, group) =
+            client_handshake(addr, &[&version::TLS13], Some(Arc::clone(&provider)))
+                .await
+                .expect("listener should accept TLS 1.3 with X25519MLKEM768");
+        assert!(version.contains("TLSv1_3"), "unexpected version {version}");
+        assert!(
+            group.contains("X25519MLKEM768"),
+            "unexpected key exchange group {group}"
+        );
+
+        let mut classical = pingora_rustls::crypto::aws_lc_rs::default_provider();
+        classical.kx_groups = vec![pingora_rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let classical = client_handshake(addr, &[&version::TLS13], Some(Arc::new(classical))).await;
+        assert!(
+            classical.is_err(),
+            "post-quantum-only listener should reject classical X25519: {classical:?}"
+        );
     }
 }
