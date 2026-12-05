@@ -237,12 +237,13 @@ impl<C: CachePut> CachePutCtx<C> {
             }
             no_cache_reason = self.do_cache_put(&data).await?
         }
-        self.parser.finish()?;
-        self.finish().await?;
 
         if let Some(reason) = no_cache_reason {
             self.trace
                 .set_tag(|| Tag::new("uncacheable_reason", reason.as_str()));
+        } else {
+            self.parser.finish()?;
+            self.finish().await?;
         }
 
         Ok(no_cache_reason)
@@ -406,6 +407,35 @@ mod test {
         assert_eq!(no_cache, NoCacheReason::OriginNotCache);
         ctx.parser.finish().unwrap();
         ctx.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_cache_put_uncacheable_drains_body() {
+        let first = b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 4\r\n\r\nru";
+        let last = b"st";
+        let request = format!(
+            "PUT / HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n",
+            first.len() + last.len(),
+        );
+        let io = tokio_test::io::Builder::new()
+            .read(request.as_bytes())
+            .read(first)
+            .read(last)
+            .build();
+        let mut session = ServerSession::new_http1(Box::new(io));
+        assert!(session.read_request().await.unwrap());
+
+        let storage = Box::leak(Box::new(PurgeRecordingStorage::default()));
+        let mut ctx = TestCachePutCtx::new(
+            TestCachePut(),
+            CacheKey::new("uncacheable-multichunk", ""),
+            storage,
+            None,
+            Span::inactive(),
+        );
+        let reason = ctx.cache_put(&mut session).await.unwrap();
+        assert_eq!(reason, Some(NoCacheReason::OriginNotCache));
+        assert!(session.is_body_complete());
     }
 
     #[tokio::test]
