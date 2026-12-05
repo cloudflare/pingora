@@ -42,6 +42,9 @@ const RESOLUTION_DURATION: Duration = Duration::from_millis(RESOLUTION_MS);
 // round to the NEXT timestamp based on the resolution
 #[inline]
 fn round_to(raw: u128, resolution: u128) -> u128 {
+    if raw == 0 {
+        return 0;
+    }
     raw - 1 + resolution - (raw - 1) % resolution
 }
 // millisecond resolution as most
@@ -279,6 +282,25 @@ mod tests {
         assert!(!t.not_after(129));
         assert!(t.not_after(130));
         assert!(t.not_after(131));
+    }
+
+    #[test]
+    fn test_zero_deadline() {
+        assert_eq!(round_to(0, 10), 0);
+
+        let zero = Time::from(0u128);
+        assert_eq!(zero, Time(0));
+        assert_eq!(Time::from(Duration::ZERO), zero);
+        assert!(zero.not_after(0));
+
+        let tm = TimerManager::new();
+        // Bound the deadline in case registration crosses a millisecond boundary.
+        let before = Time::from(tm.zero.elapsed());
+        let _stub = tm.register_timer(Duration::ZERO);
+        let after = Time::from(tm.zero.elapsed());
+        let timers = tm.timers.get().unwrap().read();
+        let deadline = timers.keys().next().unwrap();
+        assert!((before..=after).contains(deadline));
     }
 
     #[tokio::test]
