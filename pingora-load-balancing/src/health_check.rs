@@ -379,26 +379,28 @@ impl Health {
 
     // return true when the health is flipped
     pub fn observe_health(&self, health: bool, flip_threshold: usize) -> bool {
-        let h = self.0.load();
         let mut flipped = false;
-        if h.healthy != health {
-            // opposite health observed, ready to increase the counter
-            // clone the inner
-            let mut new_health = (**h).clone();
-            new_health.consecutive_counter += 1;
-            if new_health.consecutive_counter >= flip_threshold {
-                new_health.healthy = health;
-                new_health.consecutive_counter = 0;
-                flipped = true;
+        let _ = self.0.rcu(|h| {
+            // Recompute the flip flag on every retry.
+            flipped = false;
+            if h.healthy == health && h.consecutive_counter == 0 {
+                return Arc::clone(h);
             }
-            self.0.store(Arc::new(new_health));
-        } else if h.consecutive_counter > 0 {
-            // observing the same health as the current state.
-            // reset the counter, if it is non-zero, because it is no longer consecutive
+
             let mut new_health = (**h).clone();
-            new_health.consecutive_counter = 0;
-            self.0.store(Arc::new(new_health));
-        }
+            if h.healthy != health {
+                new_health.consecutive_counter += 1;
+                if new_health.consecutive_counter >= flip_threshold {
+                    new_health.healthy = health;
+                    new_health.consecutive_counter = 0;
+                    flipped = true;
+                }
+            } else {
+                // A matching observation breaks the streak.
+                new_health.consecutive_counter = 0;
+            }
+            Arc::new(new_health)
+        });
         flipped
     }
 }
@@ -414,6 +416,45 @@ mod test {
     use crate::{discovery, Backends, SocketAddr};
     use async_trait::async_trait;
     use http::Extensions;
+
+    #[test]
+    fn test_concurrent_health_observations() {
+        const THREADS: usize = 8;
+        const CHECKS_PER_THREAD: usize = 64;
+        let health = Health::default();
+        let threshold = THREADS * CHECKS_PER_THREAD + 1;
+
+        let observe_failures = |checks_per_thread| {
+            let barrier = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        let health = health.clone();
+                        let barrier = &barrier;
+                        scope.spawn(move || {
+                            let mut flips = 0;
+                            for _ in 0..checks_per_thread {
+                                barrier.wait();
+                                flips += usize::from(health.observe_health(false, threshold));
+                            }
+                            flips
+                        })
+                    })
+                    .collect();
+
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .sum::<usize>()
+            })
+        };
+
+        assert_eq!(observe_failures(CHECKS_PER_THREAD), 0);
+        assert_eq!(health.0.load().consecutive_counter, threshold - 1);
+        assert_eq!(observe_failures(1), 1);
+        assert!(!health.ready());
+        assert_eq!(health.0.load().consecutive_counter, 0);
+    }
 
     #[tokio::test]
     async fn test_tcp_check() {
