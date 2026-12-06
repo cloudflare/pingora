@@ -320,6 +320,7 @@ impl Http2Session {
 
         if let Some(data) = data {
             body_reader.flow_control().release_capacity(data.len())?;
+            self.body_recv = self.body_recv.saturating_add(data.len());
             return Poll::Ready(Some(Ok(data)));
         }
 
@@ -867,6 +868,66 @@ mod tests_h2 {
 
         let mut total = 0;
         while let Some(chunk) = h2s.read_response_body().await.unwrap() {
+            total += chunk.len();
+        }
+        assert_eq!(total, 3);
+        assert_eq!(h2s.body_bytes_received(), 3);
+    }
+
+    #[tokio::test]
+    async fn poll_h2_body_bytes_received_multi_frames() {
+        let (client_io, server_io) = duplex(65536);
+
+        // Server: respond with two DATA frames "a" and "bc"
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            if let Some(result) = conn.accept().await {
+                let (req, mut send_resp) = result.unwrap();
+                assert_eq!(req.method(), http::Method::GET);
+                let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                let mut send_stream = send_resp.send_response(resp, false).unwrap();
+                send_stream.send_data(Bytes::from("a"), false).unwrap();
+                send_stream.send_data(Bytes::from("bc"), true).unwrap();
+                // Signal graceful shutdown so the accept loop can exit after the client finishes
+                conn.graceful_shutdown();
+            }
+            // Drive the server connection until the client closes
+            while let Some(_res) = conn.accept().await {}
+        });
+
+        // Client: build Http2Session and read response
+        let (send_req, connection) = h2::client::handshake(client_io).await.unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let ping_timeout = Arc::new(AtomicBool::new(false));
+        tokio::spawn(async move {
+            let _ = connection.await;
+            let _ = closed_tx.send(true);
+        });
+
+        let digest = Digest::default();
+        let conn_ref = crate::connectors::http::v2::ConnectionRef::new(
+            send_req.clone(),
+            closed_rx,
+            ping_timeout,
+            0,
+            1,
+            digest,
+        );
+        let mut h2s = Http2Session::new(send_req, conn_ref);
+
+        // minimal request
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header(http::header::HOST, "example.com")
+            .unwrap();
+        h2s.write_request_header(Box::new(req), true).unwrap();
+        h2s.read_response_header().await.unwrap();
+
+        let mut total = 0;
+        while let Some(chunk) = futures::future::poll_fn(|cx| h2s.poll_read_response_body(cx))
+            .await
+            .transpose()
+            .unwrap()
+        {
             total += chunk.len();
         }
         assert_eq!(total, 3);
