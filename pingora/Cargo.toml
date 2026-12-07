@@ -119,6 +119,11 @@ rustls = [
     "any_tls",
 ]
 
+rustls-aws-lc-rs = [
+    "rustls",
+    "pingora-core/rustls-aws-lc-rs",
+]
+
 #! ### Pingora extensions
 
 ## Include the [proxy](crate::proxy) module

@@ -31,9 +31,9 @@ pub use rustls::server::{
 };
 pub use rustls::sign;
 pub use rustls::{
-    client::WebPkiServerVerifier, crypto::CryptoProvider, version, CertificateError, ClientConfig,
-    DigitallySignedStruct, Error as RusTlsError, KeyLogFile, RootCertStore, ServerConfig,
-    SignatureScheme, Stream,
+    client::WebPkiServerVerifier, crypto, crypto::CryptoProvider, version, CertificateError,
+    ClientConfig, DigitallySignedStruct, Error as RusTlsError, KeyLogFile, RootCertStore,
+    ServerConfig, SignatureScheme, Stream, SupportedProtocolVersion,
 };
 
 /// Install the default `aws-lc-rs` CryptoProvider for rustls.
