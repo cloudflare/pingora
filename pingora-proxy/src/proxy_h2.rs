@@ -510,7 +510,7 @@ where
                     return Err(e);
                 }
             }
-            let task = self
+            let (flushed_body, task) = self
                 .h2_response_filter(session, t, ctx, serve_from_cache, range_body_filter, false)
                 .await?;
             if serve_from_cache.is_miss_header() {
@@ -522,6 +522,7 @@ where
                 }
                 continue;
             }
+            filtered_tasks.extend(flushed_body);
             filtered_tasks.push(task);
         }
 
@@ -851,15 +852,18 @@ where
                         && serve_from_cache.is_on()
                         && !session.has_pending_downstream_tasks() => { // backpressure: don't queue if pending writes
 
-                    let task = self.h2_response_filter(session, task?, ctx,
+                    let (flushed_body, task) = self.h2_response_filter(session, task?, ctx,
                         &mut serve_from_cache,
                         &mut range_body_filter, true).await?;
                     debug!("serve_from_cache task {task:?}");
+                    let tasks: Vec<HttpTask> = flushed_body.into_iter().chain([task]).collect();
 
                     if session.downstream_session.supports_proxy_task_api() {
-                        session.send_downstream_proxy_task(task).await?;
+                        for task in tasks {
+                            session.send_downstream_proxy_task(task).await?;
+                        }
                     } else {
-                        match session.write_response_tasks(vec![task]).await {
+                        match session.write_response_tasks(tasks).await {
                             Ok(b) => response_state.maybe_set_cache_done(b),
                             Err(e) => if serve_from_cache.is_miss() {
                                 // give up writing to downstream but wait for upstream cache write to finish
@@ -1031,6 +1035,8 @@ where
         Ok(reuse_downstream)
     }
 
+    /// Runs the response filters on `task`. Returns the filtered task, preceded by a body chunk
+    /// when the body filter flushed bytes at the end of a body that ended in trailers.
     async fn h2_response_filter(
         &self,
         session: &mut Session<DS>,
@@ -1039,7 +1045,7 @@ where
         serve_from_cache: &mut ServeFromCache,
         range_body_filter: &mut RangeBodyFilter,
         from_cache: bool, // are the task from cache already
-    ) -> Result<HttpTask>
+    ) -> Result<(Option<HttpTask>, HttpTask)>
     where
         SV: ProxyHttp<DS> + Send + Sync,
         <SV as ProxyHttp<DS>>::CTX: Send + Sync,
@@ -1084,7 +1090,7 @@ where
             if !serve_from_cache
                 .should_write_response(session.downstream_abandoned_during_cache_fill())
             {
-                return Ok(task);
+                return Ok((None, task));
             }
         } // else: cached/local response, no need to trigger upstream filters and caching
 
@@ -1096,6 +1102,7 @@ where
             CachePhase::Disabled(NoCacheReason::PredictedResponseTooLarge)
         );
 
+        let mut flushed_body = None;
         let res = match task {
             HttpTask::Header(mut header, eos) => {
                 /* Downstream revalidation, only needed when cache is on because otherwise origin
@@ -1157,6 +1164,21 @@ where
                 panic!("Unexpected UpgradedBody task while proxy h2");
             }
             HttpTask::Trailer(mut trailers) => {
+                // The trailers, not a body chunk, end the stream, so the body filter has not
+                // seen `end_of_stream` yet. Let it flush what it buffered before the trailers.
+                let mut data = None;
+                if let Some(duration) = self
+                    .inner
+                    .response_body_filter(session, &mut data, true, ctx)
+                    .await?
+                {
+                    trace!("delaying downstream response for {duration:?}");
+                    time::sleep(duration).await;
+                }
+                flushed_body = data
+                    .filter(|data| !data.is_empty())
+                    .map(|data| HttpTask::Body(Some(data), false));
+
                 let trailer_buffer = match trailers.as_mut() {
                     Some(trailers) => {
                         debug!("Parsing response trailers..");
@@ -1200,7 +1222,7 @@ where
                 session.cache.response_became_cacheable();
             }
         }
-        res
+        res.map(|task| (flushed_body, task))
     }
 
     /// Logs a failed write of the request body to the upstream. An upstream that stopped the
@@ -2944,5 +2966,170 @@ mod tests {
             let outcome = run_h2_client_upload_stop(path, source, false).await;
             assert_h2_client_got_early_response(outcome, path);
         }
+    }
+
+    /// Buffers the whole response body and returns it on `end_of_stream`, as a filter that
+    /// rewrites a body does. Records the `end_of_stream` of each call.
+    #[derive(Default)]
+    struct BufferingBodyFilter {
+        end_of_stream_calls: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl ProxyHttp for BufferingBodyFilter {
+        type CTX = bytes::BytesMut;
+
+        fn new_ctx(&self) -> Self::CTX {
+            bytes::BytesMut::new()
+        }
+
+        async fn upstream_peer(
+            &self,
+            _session: &mut Session,
+            _ctx: &mut Self::CTX,
+        ) -> Result<Box<HttpPeer>> {
+            unreachable!("test calls the transport loop directly")
+        }
+
+        async fn response_body_filter(
+            &self,
+            _session: &mut Session,
+            body: &mut Option<Bytes>,
+            end_of_stream: bool,
+            ctx: &mut Self::CTX,
+        ) -> Result<Option<Duration>> {
+            self.end_of_stream_calls.lock().unwrap().push(end_of_stream);
+            if let Some(chunk) = body.take() {
+                ctx.extend_from_slice(&chunk);
+            }
+            if end_of_stream {
+                *body = Some(ctx.split().freeze());
+            }
+            Ok(None)
+        }
+    }
+
+    /// An upstream that ends its body with trailers, as gRPC does, sends no data frame with
+    /// `END_STREAM`. The body filter still gets one call with `end_of_stream`, and the client
+    /// gets what it returns ahead of the trailers.
+    #[tokio::test]
+    async fn body_filter_sees_end_of_stream_before_upstream_trailers() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let (mut requests, connection) = h2::client::handshake(client_io).await.unwrap();
+        let client_connection = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut server_connection = h2_server::handshake(Box::new(server_io), None)
+            .await
+            .unwrap();
+        let request = http::Request::builder()
+            .uri("https://example.com/trailers")
+            .body(())
+            .unwrap();
+        let (response, _) = requests.send_request(request, true).unwrap();
+        let digest = Arc::new(Digest::default());
+        let Some(H2Accept::Session(http)) =
+            SessionV2::from_h2_conn(&mut server_connection, digest.clone())
+                .await
+                .unwrap()
+        else {
+            panic!("expected the request")
+        };
+        let server_connection = tokio::spawn(async move {
+            while let Ok(Some(_)) =
+                SessionV2::from_h2_conn(&mut server_connection, digest.clone()).await
+            {}
+        });
+        let modules = HttpModules::new();
+        let mut session = Session::new(
+            Box::new(HttpSession::new_http2(http)),
+            &modules,
+            #[cfg(feature = "upstream_modules")]
+            &modules,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let inner = BufferingBodyFilter::default();
+        let end_of_stream_calls = Arc::clone(&inner.end_of_stream_calls);
+        let proxy = HttpProxy::new(inner, Arc::new(ServerConf::default()));
+        let (upstream_io, _upstream_server_io) = tokio::io::duplex(64 * 1024);
+        let (mut h2_client, _upstream_connection) =
+            h2::client::handshake(upstream_io).await.unwrap();
+        let upstream_request = http::Request::builder()
+            .uri("https://example.com/trailers")
+            .body(())
+            .unwrap();
+        let (_upstream_response, mut request_body) =
+            h2_client.send_request(upstream_request, false).unwrap();
+        let (response_tx, response_rx) = mpsc::channel(TASK_BUFFER_SIZE);
+        let mut custom_writer = None;
+        let mut custom_reader = None;
+        let mut ctx = proxy.inner.new_ctx();
+
+        let proxy_loop = proxy.bidirection_down_to_up(
+            &mut session,
+            &mut request_body,
+            response_rx,
+            &mut ctx,
+            None,
+            false,
+            &mut custom_writer,
+            &mut custom_reader,
+            Arc::new(AtomicU8::new(PipeState::Active as u8)),
+        );
+        let upstream = async move {
+            let mut header = ResponseHeader::build(200, None).unwrap();
+            header
+                .insert_header("content-type", "application/grpc")
+                .unwrap();
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            let tasks = [
+                HttpTask::Header(Box::new(header), false),
+                HttpTask::Body(Some(Bytes::from_static(b"hello ")), false),
+                HttpTask::Body(Some(Bytes::from_static(b"world")), false),
+                HttpTask::Trailer(Some(Box::new(trailers))),
+                HttpTask::Done,
+            ];
+            for task in tasks {
+                // A loop that has already ended dropped its receiver; its result says why.
+                if response_tx.send(task).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(proxy_loop, upstream)
+        })
+        .await
+        .expect("H2 transport loop did not finish");
+        assert!(result.unwrap(), "the downstream session should be reusable");
+        tokio::time::timeout(Duration::from_secs(5), session.downstream_session.finish())
+            .await
+            .expect("finishing the HTTP/2 session did not return")
+            .expect("finishing the HTTP/2 session failed");
+
+        let response = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .expect("the client got no response")
+            .expect("the client's stream failed");
+        assert_eq!(response.status(), 200);
+        let mut body = response.into_body();
+        let mut read = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.expect("the response body failed");
+            let _ = body.flow_control().release_capacity(chunk.len());
+            read.extend_from_slice(&chunk);
+        }
+        let trailers = body
+            .trailers()
+            .await
+            .expect("reading the trailers failed")
+            .expect("the client got no trailers");
+        assert_eq!(read, b"hello world");
+        assert_eq!(trailers["grpc-status"], "0");
+        assert_eq!(*end_of_stream_calls.lock().unwrap(), [false, false, true]);
+        server_connection.abort();
+        client_connection.abort();
     }
 }
