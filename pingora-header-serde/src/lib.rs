@@ -24,7 +24,7 @@
 pub mod dict;
 mod thread_zstd;
 
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use http::Version;
 use pingora_error::{Error, ErrorType, ImmutStr, Result};
 pub use pingora_http::h1::{HeaderLimit, ResponseParserConfig};
@@ -227,7 +227,7 @@ fn buf_to_http_header_with_parser_config(
 ) -> Result<ResponseHeader> {
     let mut storage = HeaderStorage::new();
     match parse_response(&mut storage, buf, parser_config) {
-        Ok(ParseStatus::Complete(_size, response)) => parsed_to_header(&response),
+        Ok(ParseStatus::Complete(_size, response)) => parsed_to_header(buf, &response),
         Ok(ParseStatus::Partial) => {
             // We always feed the buffer that contains the entire header to parse.
             Error::e_explain(ErrorType::InternalError, "incomplete uncompressed header")
@@ -245,14 +245,23 @@ fn buf_to_http_header_with_parser_config(
 }
 
 #[inline]
-fn parsed_to_header(parsed: &ParsedResponse<'_, '_>) -> Result<ResponseHeader> {
+fn parsed_to_header(buf: &[u8], parsed: &ParsedResponse<'_, '_>) -> Result<ResponseHeader> {
     // code should always be there
     // TODO: allow reading the parsed http version?
     let mut resp = ResponseHeader::build(parsed.code().unwrap(), Some(parsed.header_count()))?;
 
+    // Copy the header block once and make every name and value a slice of it, instead of
+    // allocating each of them. The parsed fields borrow from `buf`, so their offsets in `buf`
+    // are their offsets in `raw`.
+    let raw = Bytes::copy_from_slice(buf);
+    let base = buf.as_ptr() as usize;
+    let slice_of = |field: &[u8]| {
+        let start = field.as_ptr() as usize - base;
+        raw.slice(start..start + field.len())
+    };
     for header in parsed.headers() {
-        let header_value = pingora_http::header_value_from_slice(header.value);
-        resp.append_header(header.name.to_string(), header_value)?;
+        let header_value = pingora_http::header_value_from_raw(slice_of(header.value));
+        resp.append_header(slice_of(header.name.as_bytes()), header_value)?;
     }
 
     Ok(resp)
