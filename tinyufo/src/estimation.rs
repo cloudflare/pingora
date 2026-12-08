@@ -17,20 +17,24 @@ use std::hash::Hash;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 struct Estimator {
-    estimator: Box<[(Box<[AtomicU8]>, RandomState)]>,
+    estimator: Box<[Box<[AtomicU8]>]>,
+    hasher: RandomState,
 }
+
+// The count-min depth formula with δ = 1/n asks for log2(n) rows, 20 for 1M items, and each row
+// costs a hash and a cache miss on every update. TinyLFU only compares frequencies, and 4 rows give
+// the same hit ratio in bench_hit_ratio as log2(n) did.
+const DEPTH: usize = 4;
 
 impl Estimator {
     fn optimal_paras(items: usize) -> (usize, usize) {
         use std::cmp::max;
         // derived from https://en.wikipedia.org/wiki/Count%E2%80%93min_sketch
-        // width = ceil(e / ε)
-        // depth = ceil(ln(1 − δ) / ln(1 / 2))
+        // width = ceil(e / ε), rounded up to a power of two to index with a mask
         let error_range = 1.0 / (items as f64);
-        let failure_probability = 1.0 / (items as f64);
         (
-            max((std::f64::consts::E / error_range).ceil() as usize, 16),
-            max((failure_probability.ln() / 0.5f64.ln()).ceil() as usize, 2),
+            max((std::f64::consts::E / error_range).ceil() as usize, 16).next_power_of_two(),
+            DEPTH,
         )
     }
 
@@ -57,27 +61,36 @@ impl Estimator {
     }
 
     /// Create a new `Estimator` with the given amount of hashes and columns (slots) using
-    /// the given random source.
+    /// the given random source. `slots` must be a power of two.
     pub fn new(hashes: usize, slots: usize, random: impl Fn() -> RandomState) -> Self {
-        let mut estimator = Vec::with_capacity(hashes);
-        for _ in 0..hashes {
-            let mut slot = Vec::with_capacity(slots);
-            for _ in 0..slots {
-                slot.push(AtomicU8::new(0));
-            }
-            estimator.push((slot.into_boxed_slice(), random()));
-        }
+        assert!(slots.is_power_of_two());
+        let estimator = (0..hashes)
+            .map(|_| (0..slots).map(|_| AtomicU8::new(0)).collect())
+            .collect();
 
         Estimator {
-            estimator: estimator.into_boxed_slice(),
+            estimator,
+            hasher: random(),
         }
+    }
+
+    /// The counters of `key`, one per row.
+    ///
+    /// The rows are indexed from a single hash by double hashing (Kirsch-Mitzenmacher) instead of
+    /// hashing the key once per row.
+    fn counters<T: Hash>(&self, key: T) -> impl Iterator<Item = &AtomicU8> {
+        let hash = self.hasher.hash_one(key) as usize;
+        // odd, so that with a power of two width every row lands on a different index
+        let step = hash.rotate_left(32) | 1;
+        self.estimator
+            .iter()
+            .enumerate()
+            .map(move |(i, slot)| &slot[hash.wrapping_add(step.wrapping_mul(i)) & (slot.len() - 1)])
     }
 
     pub fn incr<T: Hash>(&self, key: T) -> u8 {
         let mut min = u8::MAX;
-        for (slot, hasher) in self.estimator.iter() {
-            let hash = hasher.hash_one(&key) as usize;
-            let counter = &slot[hash % slot.len()];
+        for counter in self.counters(key) {
             let (_current, new) = incr_no_overflow(counter);
             min = std::cmp::min(min, new);
         }
@@ -87,9 +100,7 @@ impl Estimator {
     /// Get the estimated frequency of `key`.
     pub fn get<T: Hash>(&self, key: T) -> u8 {
         let mut min = u8::MAX;
-        for (slot, hasher) in self.estimator.iter() {
-            let hash = hasher.hash_one(&key) as usize;
-            let counter = &slot[hash % slot.len()];
+        for counter in self.counters(key) {
             let current = counter.load(Ordering::Relaxed);
             min = std::cmp::min(min, current);
         }
@@ -98,7 +109,7 @@ impl Estimator {
 
     /// right shift all values inside this `Estimator`.
     pub fn age(&self, shift: u8) {
-        for (slot, _) in self.estimator.iter() {
+        for slot in self.estimator.iter() {
             for counter in slot.iter() {
                 // we don't CAS because the only update between the load and store
                 // is fetch_add(1), which should be fine to miss/ignore
@@ -204,8 +215,8 @@ mod tests {
     fn test_cmk_paras() {
         let (slots, hashes) = Estimator::optimal_paras(1_000_000);
         // just smoke check some standard input
-        assert_eq!(slots, 2718282);
-        assert_eq!(hashes, 20);
+        assert_eq!(slots, 4194304);
+        assert_eq!(hashes, 4);
     }
 
     #[test]
