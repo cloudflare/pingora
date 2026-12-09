@@ -3935,6 +3935,105 @@ mod test {
             .expect("load balancer group task failed");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_load_balancer_group_retries_failed_one_shot_update() {
+        let discovery = Arc::new(FailThenWaitDiscovery {
+            backend: Backend::new("1.0.0.1:80").unwrap(),
+            attempts: AtomicUsize::new(0),
+            allow_success: Notify::new(),
+        });
+        // No update frequency: discovery is meant to succeed once. A failed
+        // first attempt must be retried, or readiness never arrives.
+        let group = LoadBalancerGroup::<TestSelection>::from_backends_with_configs(
+            Backends::new(Box::new(Arc::clone(&discovery))),
+            [Some(TestSelectionConfig {
+                reverse: false,
+                tracker: None,
+            })],
+        );
+        assert!(group.update_frequency.is_none());
+        let group = Arc::new(group);
+
+        let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(false);
+        let run_group = Arc::clone(&group);
+        let run_task = tokio::spawn(async move {
+            run_group
+                .run(shutdown, Some(ServiceReadyNotifier::new(ready_tx)))
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while discovery.attempts.load(Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("failed one-shot discovery was not retried");
+        assert!(!*ready_rx.borrow());
+
+        discovery.allow_success.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), ready_rx.changed())
+            .await
+            .expect("ready notification timed out")
+            .expect("ready notifier was dropped");
+        assert!(*ready_rx.borrow());
+        assert_eq!(discovery.attempts.load(Relaxed), 2);
+
+        // One-shot discovery has nothing left to do after it succeeds.
+        tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("load balancer group did not finish after one-shot success")
+            .expect("load balancer group task failed");
+        drop(shutdown_tx);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_one_shot_health_check_waits_for_retried_one_shot_update() {
+        let discovery = Arc::new(FailThenWaitDiscovery {
+            backend: Backend::new("1.0.0.1:80").unwrap(),
+            attempts: AtomicUsize::new(0),
+            allow_success: Notify::new(),
+        });
+        let checks = Arc::new(AtomicUsize::new(0));
+        let mut backends = Backends::new(Box::new(Arc::clone(&discovery)));
+        backends.set_health_check(Box::new(CountingHealthCheck {
+            checks: Arc::clone(&checks),
+        }));
+        // Both discovery and health checks run once.
+        let group = LoadBalancerGroup::<TestSelection>::from_backends_with_configs(
+            backends,
+            [Some(TestSelectionConfig {
+                reverse: false,
+                tracker: None,
+            })],
+        );
+        assert!(group.update_frequency.is_none());
+        assert!(group.health_check_frequency.is_none());
+        let group = Arc::new(group);
+
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let run_group = Arc::clone(&group);
+        let run_task = tokio::spawn(async move { run_group.run(shutdown, None).await });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while discovery.attempts.load(Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("failed one-shot discovery was not retried");
+        discovery.allow_success.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("load balancer group did not finish")
+            .expect("load balancer group task failed");
+        // The only health pass must cover the backend that discovery found,
+        // not the empty membership from before the retry succeeded.
+        assert_eq!(checks.load(Relaxed), 1);
+    }
+
     // Finding 1: a blocking selector build must not open a fail-closed window;
     // the previously published selection stays usable until the new selector is
     // built and published, then the new selection becomes usable.
