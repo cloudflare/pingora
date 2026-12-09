@@ -652,6 +652,10 @@ fn depends_on_accept_encoding(
 ) -> bool {
     use http::header::CONTENT_ENCODING;
 
+    if !transformable(resp) {
+        return false;
+    }
+
     (decompress_enabled.iter().any(|enabled| *enabled)
         && resp.headers.get(CONTENT_ENCODING).is_some())
         || (compress_enabled && compressible(resp))
@@ -685,9 +689,27 @@ fn test_decide_on_accept_encoding() {
     assert!(!depends_on_accept_encoding(&resp, true, &[false]));
 }
 
+// a 206 body is a range of the identity bytes, and no-transform opts out (RFC 9111 5.2.2.6)
+fn transformable(resp: &ResponseHeader) -> bool {
+    if resp.status == http::StatusCode::PARTIAL_CONTENT {
+        return false;
+    }
+    !resp
+        .headers
+        .get_all(http::header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|v| std::str::from_utf8(v.as_bytes()).ok())
+        .flat_map(|v| v.split(','))
+        .any(|d| d.trim().eq_ignore_ascii_case("no-transform"))
+}
+
 // filter response header to see if (de)compression is needed
 fn decide_action(resp: &ResponseHeader, accept_encoding: &[Algorithm]) -> Action {
     use http::header::CONTENT_ENCODING;
+
+    if !transformable(resp) {
+        return Action::Noop;
+    }
 
     let content_encoding = if let Some(ce) = resp.headers.get(CONTENT_ENCODING) {
         // https://www.rfc-editor.org/rfc/rfc9110#name-content-encoding
@@ -818,6 +840,40 @@ fn test_decide_action() {
     let mut header = ResponseHeader::build(200, None).unwrap();
     header.insert_header("content-encoding", "br").unwrap();
     assert_eq!(decide_action(&header, &[Dcb]), Decompress(Brotli));
+}
+
+#[test]
+fn test_decide_action_not_transformable() {
+    use Action::*;
+    use Algorithm::*;
+
+    // a byte range of the identity body is left alone
+    let mut header = ResponseHeader::build(206, None).unwrap();
+    header.insert_header("content-type", "text/html").unwrap();
+    header
+        .insert_header("content-range", "bytes 100-399/1024")
+        .unwrap();
+    assert_eq!(decide_action(&header, &[Gzip]), Noop);
+    header.insert_header("content-encoding", "gzip").unwrap();
+    assert_eq!(decide_action(&header, &[]), Noop);
+    assert!(!depends_on_accept_encoding(&header, true, &[true]));
+
+    // the origin asked for no transformation
+    let mut header = ResponseHeader::build(200, None).unwrap();
+    header.insert_header("content-type", "text/html").unwrap();
+    header
+        .insert_header("cache-control", "public, No-Transform")
+        .unwrap();
+    assert_eq!(decide_action(&header, &[Gzip]), Noop);
+    header.insert_header("content-encoding", "gzip").unwrap();
+    assert_eq!(decide_action(&header, &[]), Noop);
+    assert!(!depends_on_accept_encoding(&header, true, &[true]));
+
+    // other directives do not stop compression
+    let mut header = ResponseHeader::build(200, None).unwrap();
+    header.insert_header("content-type", "text/html").unwrap();
+    header.insert_header("cache-control", "no-store").unwrap();
+    assert_eq!(decide_action(&header, &[Gzip]), Compress(Gzip));
 }
 
 #[test]
