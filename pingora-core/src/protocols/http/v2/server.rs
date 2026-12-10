@@ -55,6 +55,10 @@ pub use h2::server::Builder as H2Options;
 // 64 KiB decoded header-list limit.
 const DEFAULT_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 100;
+// Bounded flow-control receive windows so uploads are not capped at h2's 64 KiB/RTT default,
+// while capping worst-case buffered request body bytes per connection.
+const DEFAULT_INITIAL_WINDOW_SIZE: u32 = 1024 * 1024;
+const DEFAULT_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 
 // Per-connection budget for requests rejected during acceptance. Valid streams do not reset it,
 // preventing unbounded rejection work, but interoperability errors can also consume the budget.
@@ -65,11 +69,13 @@ const MAX_MALFORMED_STREAMS_PER_CONN: usize = 32;
 /// Build [`H2Options`] with bounded defaults for received requests.
 ///
 /// Use this as the starting point when customizing options to retain the default
-/// decoded header-list and concurrent-stream limits.
+/// decoded header-list, concurrent-stream, and flow-control window limits.
 pub fn default_h2_options() -> H2Options {
     let mut options = H2Options::default();
     options.max_header_list_size(DEFAULT_MAX_HEADER_LIST_SIZE);
     options.max_concurrent_streams(DEFAULT_MAX_CONCURRENT_STREAMS);
+    options.initial_window_size(DEFAULT_INITIAL_WINDOW_SIZE);
+    options.initial_connection_window_size(DEFAULT_INITIAL_CONNECTION_WINDOW_SIZE);
     options
 }
 
@@ -1009,9 +1015,15 @@ mod test {
     use tokio::sync::oneshot;
     use tokio_stream::StreamExt;
 
-    async fn advertised_settings(options: Option<H2Options>) -> Settings {
+    async fn advertised_settings_and_conn_window(options: Option<H2Options>) -> (Settings, u32) {
+        const RFC_DEFAULT_WINDOW_SIZE: u32 = 65_535;
         let (mut client, server) = duplex(65536);
-        let handshake = tokio::spawn(async move { handshake(Box::new(server), options).await });
+        let server_task = tokio::spawn(async move {
+            let mut conn = handshake(Box::new(server), options).await.unwrap();
+            // Drive the connection so h2 flushes any initial connection-level WINDOW_UPDATE
+            // and acknowledges the client's SETTINGS frame.
+            while conn.accept().await.is_some() {}
+        });
 
         client
             .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
@@ -1023,8 +1035,26 @@ mod test {
             frame => panic!("expected SETTINGS frame, received {frame:?}"),
         };
 
-        let _ = handshake.await.unwrap().unwrap();
-        settings
+        // Send an empty SETTINGS frame; the server flushes any initial connection-level
+        // WINDOW_UPDATE before or alongside its SETTINGS ACK.
+        codec
+            .send(Frame::Settings(Settings::default()))
+            .await
+            .unwrap();
+        let mut conn_window = RFC_DEFAULT_WINDOW_SIZE;
+        while let Some(frame) = codec.next().await {
+            match frame.unwrap() {
+                Frame::WindowUpdate(wu) if wu.stream_id().is_zero() => {
+                    conn_window += wu.size_increment();
+                }
+                Frame::Settings(s) if s.is_ack() => break,
+                _ => {}
+            }
+        }
+
+        drop(codec);
+        server_task.await.unwrap();
+        (settings, conn_window)
     }
 
     #[test]
@@ -1564,7 +1594,7 @@ mod test {
 
     #[tokio::test]
     async fn test_server_handshake_uses_bounded_default_options() {
-        let settings = advertised_settings(None).await;
+        let (settings, conn_window) = advertised_settings_and_conn_window(None).await;
 
         assert_eq!(
             settings.max_header_list_size(),
@@ -1574,6 +1604,11 @@ mod test {
             settings.max_concurrent_streams(),
             Some(DEFAULT_MAX_CONCURRENT_STREAMS)
         );
+        assert_eq!(
+            settings.initial_window_size(),
+            Some(DEFAULT_INITIAL_WINDOW_SIZE)
+        );
+        assert_eq!(conn_window, DEFAULT_INITIAL_CONNECTION_WINDOW_SIZE);
     }
 
     #[tokio::test]
@@ -1581,11 +1616,15 @@ mod test {
         let mut options = H2Options::default();
         options.max_header_list_size(1234);
         options.max_concurrent_streams(42);
+        options.initial_window_size(128 * 1024);
+        options.initial_connection_window_size(256 * 1024);
 
-        let settings = advertised_settings(Some(options)).await;
+        let (settings, conn_window) = advertised_settings_and_conn_window(Some(options)).await;
 
         assert_eq!(settings.max_header_list_size(), Some(1234));
         assert_eq!(settings.max_concurrent_streams(), Some(42));
+        assert_eq!(settings.initial_window_size(), Some(128 * 1024));
+        assert_eq!(conn_window, 256 * 1024);
     }
 
     #[tokio::test]
