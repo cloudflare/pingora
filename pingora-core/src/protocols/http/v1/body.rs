@@ -1189,6 +1189,29 @@ impl<C: Buf> Buf for WriteBuf<C> {
     }
 }
 
+impl WriteBuf {
+    fn poll_write_body<S: AsyncWrite + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: Pin<&mut S>,
+        payload: usize,
+        accepted: &mut usize,
+    ) -> Poll<std::io::Result<()>> {
+        let trailer = match self {
+            Self::Simple(_) => 0,
+            Self::Chained(_) => 2,
+        };
+        pin!(write_counted(
+            stream.get_mut(),
+            self,
+            payload,
+            trailer,
+            accepted
+        ))
+        .poll(cx)
+    }
+}
+
 enum WriteState {
     /// No write in progress
     Idle,
@@ -1248,6 +1271,8 @@ impl std::fmt::Debug for FinishWriteState {
 /// Tracks the pending body bytes, write progress
 /// (idle → writing → flushing → done), and an optional timeout.
 struct SendBodyState {
+    /// Response or request payload accepted across all body writes.
+    accepted: usize,
     /// Application bytes queued to be written
     pending_bytes: Option<Bytes>,
     /// Current write state for cancel-safe operations
@@ -1275,12 +1300,32 @@ impl std::fmt::Debug for SendBodyState {
 impl SendBodyState {
     fn new() -> Self {
         SendBodyState {
+            accepted: 0,
             pending_bytes: None,
             write_state: WriteState::Idle,
             timeout_duration: None,
             timeout_fut: None,
         }
     }
+}
+
+// Track progress before returning Pending or an error. The chunk size line
+// and trailing CRLF are framing, so only count changes in the payload range.
+async fn write_counted<S: AsyncWrite + Unpin, B: Buf + Unpin>(
+    stream: &mut S,
+    buf: &mut B,
+    payload: usize,
+    trailer: usize,
+    accepted: &mut usize,
+) -> std::io::Result<()> {
+    let remaining = |buf: &B| buf.remaining().saturating_sub(trailer).min(payload);
+    std::future::poll_fn(|cx| {
+        let before = remaining(buf);
+        let result = pin!(stream.write_all_buf(buf)).poll(cx);
+        *accepted += before - remaining(buf);
+        result
+    })
+    .await
 }
 
 /// Tracks how response body bytes are framed and written to the wire.
@@ -1290,7 +1335,7 @@ impl SendBodyState {
 /// write progress.
 pub struct BodyWriter {
     pub body_mode: BodyMode,
-    // Boxed to reduce inline size. Only used by the cancel-safe proxy task API.
+    // Keep write progress out of the inline session size.
     send_body_state: Box<SendBodyState>,
     send_finish_state: FinishWriteState,
 }
@@ -1308,6 +1353,10 @@ impl BodyWriter {
             send_body_state: Box::new(SendBodyState::new()),
             send_finish_state: FinishWriteState::NotStarted,
         }
+    }
+
+    pub(super) fn body_bytes_sent(&self) -> usize {
+        self.send_body_state.accepted
     }
 
     pub fn init_chunked(&mut self) {
@@ -1382,7 +1431,14 @@ impl BodyWriter {
                 } else {
                     to_write = buf.len();
                 }
-                let res = stream.write_all(&buf[..to_write]).await;
+                let res = write_counted(
+                    stream,
+                    &mut &buf[..to_write],
+                    to_write,
+                    0,
+                    &mut self.send_body_state.accepted,
+                )
+                .await;
                 match res {
                     Ok(()) => {
                         self.body_mode = BM::ContentLength(total, written + to_write);
@@ -1421,10 +1477,15 @@ impl BodyWriter {
 
                 let chuck_size_buf = format!("{:X}\r\n", chunk_size);
                 let mut output_buf = Bytes::from(chuck_size_buf).chain(buf).chain(&b"\r\n"[..]);
-                stream
-                    .write_all_buf(&mut output_buf)
-                    .await
-                    .or_err(WriteError, "while writing body")?;
+                write_counted(
+                    stream,
+                    &mut output_buf,
+                    chunk_size,
+                    2,
+                    &mut self.send_body_state.accepted,
+                )
+                .await
+                .or_err(WriteError, "while writing body")?;
                 stream.flush().await.or_err(WriteError, "flushing body")?;
                 self.body_mode = BM::ChunkedEncoding(written + chunk_size);
                 Ok(Some(chunk_size))
@@ -1443,7 +1504,15 @@ impl BodyWriter {
     {
         match self.body_mode {
             BM::UntilClose(written) => {
-                let res = stream.write_all(buf).await;
+                let mut remaining = buf;
+                let res = write_counted(
+                    stream,
+                    &mut remaining,
+                    buf.len(),
+                    0,
+                    &mut self.send_body_state.accepted,
+                )
+                .await;
                 match res {
                     Ok(()) => {
                         self.body_mode = BM::UntilClose(written + buf.len());
@@ -1841,9 +1910,12 @@ impl BodyWriter {
         if let WriteState::Writing(size, ref mut buf) = &mut self.send_body_state.write_state {
             let bytes_written = *size;
 
-            // Attempt write. Re-create tokio's stateless `write_all_buf`
-            // future per poll; progress is carried by `buf`.
-            match ready!(pin!(stream.as_mut().get_mut().write_all_buf(buf)).poll(cx)) {
+            match ready!(buf.poll_write_body(
+                cx,
+                stream.as_mut(),
+                bytes_written,
+                &mut self.send_body_state.accepted
+            )) {
                 Ok(()) => {
                     // Write completed - update body_mode to track bytes written
                     let (total, written) = self.body_mode.expect_content_length();
@@ -1938,11 +2010,12 @@ impl BodyWriter {
         if let WriteState::Writing(size, ref mut buf) = &mut self.send_body_state.write_state {
             let bytes_written = *size;
 
-            // Attempt vectored write for chained buffer (chunk size + data + CRLF).
-            // Re-create tokio's stateless `write_all_buf` future per poll; it
-            // opportunistically uses vectored writes when the stream supports
-            // them. Progress is carried by `buf`.
-            match ready!(pin!(stream.as_mut().get_mut().write_all_buf(buf)).poll(cx)) {
+            match ready!(buf.poll_write_body(
+                cx,
+                stream.as_mut(),
+                bytes_written,
+                &mut self.send_body_state.accepted
+            )) {
                 Ok(()) => {
                     // Write completed - update body_mode with application bytes (not wire bytes)
                     let written = self.body_mode.expect_chunked();
@@ -2015,9 +2088,12 @@ impl BodyWriter {
         if let WriteState::Writing(size, ref mut buf) = &mut self.send_body_state.write_state {
             let bytes_written = *size;
 
-            // Attempt write. Re-create tokio's stateless `write_all_buf`
-            // future per poll; progress is carried by `buf`.
-            match ready!(pin!(stream.as_mut().get_mut().write_all_buf(buf)).poll(cx)) {
+            match ready!(buf.poll_write_body(
+                cx,
+                stream.as_mut(),
+                bytes_written,
+                &mut self.send_body_state.accepted
+            )) {
                 Ok(()) => {
                     // Write completed - update body_mode to track bytes written
                     let written = self.body_mode.expect_until_close();
