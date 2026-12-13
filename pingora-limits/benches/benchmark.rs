@@ -58,7 +58,11 @@ impl Counter for OptimizedCounter {
             v.fetch_add(value, Ordering::Relaxed);
             return;
         }
-        self.0.insert(key, AtomicUsize::new(value));
+        // Another thread may have inserted the key since the lookup missed.
+        self.0
+            .entry(key)
+            .or_default()
+            .fetch_add(value, Ordering::Relaxed);
     }
 
     fn name() -> &'static str {
@@ -203,5 +207,18 @@ fn main() {
     run_threaded_bench(THREADS, naive, SAMPLES_PER_THREAD, &distribution);
 
     let optimized: Arc<OptimizedCounter> = Default::default();
-    run_threaded_bench(THREADS, optimized, SAMPLES_PER_THREAD, &distribution);
+    run_threaded_bench(
+        THREADS,
+        optimized.clone(),
+        SAMPLES_PER_THREAD,
+        &distribution,
+    );
+
+    // Check the exact counter after all workers finish, outside the timed loop.
+    let total: usize = optimized
+        .0
+        .iter()
+        .map(|entry| entry.load(Ordering::Relaxed))
+        .sum();
+    assert_eq!(total, THREADS * SAMPLES_PER_THREAD);
 }
