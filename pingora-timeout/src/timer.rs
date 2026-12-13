@@ -56,7 +56,8 @@ impl From<u128> for Time {
 
 impl From<Duration> for Time {
     fn from(d: Duration) -> Self {
-        Time(round_to(d.as_millis(), RESOLUTION_MS as u128))
+        // Truncating to milliseconds can put a deadline just past a tick on that earlier tick.
+        Self::from(d.as_nanos().div_ceil(1_000_000))
     }
 }
 
@@ -279,6 +280,14 @@ mod tests {
         assert!(!t.not_after(129));
         assert!(t.not_after(130));
         assert!(t.not_after(131));
+    }
+
+    #[test]
+    fn fractional_deadlines_round_up_to_the_next_tick() {
+        let tick = RESOLUTION_DURATION;
+        let ns = Duration::from_nanos(1);
+        assert_eq!(Time::from(tick - ns), Time::from(tick));
+        assert_eq!(Time::from(tick + ns), Time::from(tick * 2));
     }
 
     #[tokio::test]
