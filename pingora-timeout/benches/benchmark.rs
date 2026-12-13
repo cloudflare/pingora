@@ -12,19 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use pingora_timeout::*;
+use pingora_timeout::fast_timeout;
+use std::hint::black_box;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 use tokio::time::timeout as tokio_timeout;
 
 const LOOP_SIZE: u32 = 100000;
 
-async fn bench_timeout() -> u32 {
+async fn bench_lazy_tokio_timeout() -> u32 {
     let mut n = 0;
     for _ in 0..LOOP_SIZE {
         let fut = async { 1 };
-        let to = timeout(Duration::from_secs(1), fut);
-        n += to.await.unwrap();
+        let to = pingora_timeout::tokio_timeout(Duration::from_secs(1), fut);
+        n += black_box(to).await.unwrap();
     }
     n
 }
@@ -34,7 +35,7 @@ async fn bench_tokio_timeout() -> u32 {
     for _ in 0..LOOP_SIZE {
         let fut = async { 1 };
         let to = tokio_timeout(Duration::from_secs(1), fut);
-        n += to.await.unwrap();
+        n += black_box(to).await.unwrap();
     }
     n
 }
@@ -44,7 +45,7 @@ async fn bench_fast_timeout() -> u32 {
     for _ in 0..LOOP_SIZE {
         let fut = async { 1 };
         let to = fast_timeout::fast_timeout(Duration::from_secs(1), fut);
-        n += to.await.unwrap();
+        n += black_box(to).await.unwrap();
     }
     n
 }
@@ -129,16 +130,16 @@ fn bench_timer(tm: &TimerManager) {
 #[tokio::main(worker_threads = 4)]
 async fn main() {
     let before = Instant::now();
-    bench_timeout().await;
+    assert_eq!(bench_lazy_tokio_timeout().await, LOOP_SIZE);
     let elapsed = before.elapsed();
     println!(
-        "pingora timeout {:?} total, {:?} avg per iteration",
+        "pingora lazy Tokio timeout {:?} total, {:?} avg per iteration",
         elapsed,
         elapsed / LOOP_SIZE
     );
 
     let before = Instant::now();
-    bench_fast_timeout().await;
+    assert_eq!(bench_fast_timeout().await, LOOP_SIZE);
     let elapsed = before.elapsed();
     println!(
         "pingora fast timeout {:?} total, {:?} avg per iteration",
@@ -147,7 +148,7 @@ async fn main() {
     );
 
     let before = Instant::now();
-    bench_tokio_timeout().await;
+    assert_eq!(bench_tokio_timeout().await, LOOP_SIZE);
     let elapsed = before.elapsed();
     println!(
         "tokio timeout {:?} total, {:?} avg per iteration",
