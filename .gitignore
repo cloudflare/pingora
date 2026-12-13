@@ -2,6 +2,7 @@ Cargo.lock
 /target
 **/*.rs.bk
 dhat-heap.json
+/pingora-limits/dhat-heap-*.json
 .vscode
 .idea
 .cover

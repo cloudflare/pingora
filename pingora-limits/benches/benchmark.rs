@@ -151,24 +151,13 @@ Optimized Counter thread#6 2.659831251s total, 212ns avg per operation
 Optimized Counter thread#3 2.664375398s total, 213ns avg per operation
 */
 
-/* cargo bench --features dhat-heap for memory info
-
-Pingora Estimator single thread 1.066846098s total, 10ns avg per operation
-dhat: Total:     26,184 bytes in 9 blocks
-dhat: At t-gmax: 26,184 bytes in 9 blocks
-dhat: At t-end:  1,464 bytes in 5 blocks
-dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
-Naive Counter single thread 5.429089242s total, 54ns avg per operation
-dhat: Total:     71,303,260 bytes in 20 blocks
-dhat: At t-gmax: 53,477,392 bytes in 2 blocks
-dhat: At t-end:  0 bytes in 0 blocks
-dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
-Optimized Counter single thread 4.361720355s total, 43ns avg per operation
-dhat: Total:     71,307,722 bytes in 491 blocks
-dhat: At t-gmax: 36,211,208 bytes in 34 blocks
-dhat: At t-end:  0 bytes in 0 blocks
-dhat: The data has been saved to dhat-heap.json, and is viewable with dhat/dh_view.html
-*/
+// Each single-thread run needs its own file because DHAT overwrites the previous profile.
+#[cfg(feature = "dhat-heap")]
+fn profile_counter(name: &str) -> dhat::Profiler {
+    dhat::Profiler::builder()
+        .file_name(format!("dhat-heap-{name}.json"))
+        .build()
+}
 
 fn main() {
     const SAMPLES: usize = 100_000_000;
@@ -180,21 +169,21 @@ fn main() {
     // single thread
     {
         #[cfg(feature = "dhat-heap")]
-        let _profiler = dhat::Profiler::new_heap();
+        let _profiler = profile_counter("estimator");
         let pingora_est = Estimator::new(3, 1024);
         run_bench(&pingora_est, SAMPLES, &distribution, "single thread");
     }
 
     {
         #[cfg(feature = "dhat-heap")]
-        let _profiler = dhat::Profiler::new_heap();
+        let _profiler = profile_counter("naive");
         let naive: NaiveCounter = Default::default();
         run_bench(&naive, SAMPLES, &distribution, "single thread");
     }
 
     {
         #[cfg(feature = "dhat-heap")]
-        let _profiler = dhat::Profiler::new_heap();
+        let _profiler = profile_counter("optimized");
         let optimized: OptimizedCounter = Default::default();
         run_bench(&optimized, SAMPLES, &distribution, "single thread");
     }
