@@ -12,17 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The fast and more complicated version of pingora-timeout
+//! Timeouts and sleeps backed by a shared clock thread.
 //!
-//! The following optimizations are applied:
-//! - The timeouts lazily initialize their timer when the Future is pending for the first time.
-//! - There is no global lock for creating and cancelling timeouts.
-//! - Timeout timers are rounded to the next 10ms tick and timers are shared across all timeouts with the same deadline.
+//! [`fast_timeout()`] selects the timer backend when the timeout is constructed.
+//! The fast path can start the clock thread at that point, even if the wrapped
+//! future completes on its first poll. The timer itself is registered only when
+//! the future returns [`Poll::Pending`].
 //!
-//! In order for this to work, a standalone thread is created to arm the timers, which has some
-//! overhead. As a general rule, the benefits of this don't outweigh the overhead unless
-//! there are more than about 100 timeout() calls/sec in the system. Use regular tokio timeout or
-//! [super::tokio_timeout] in the low usage case.
+//! Use [`crate::tokio_timeout()`] for lazy timer creation without a separate clock
+//! thread. See the [crate benchmarks](crate#benchmarks) to compare both paths.
 
 use super::timer::*;
 use super::*;
@@ -137,7 +135,7 @@ impl ToTimeout for FastOrTokioTimeout {
     }
 }
 
-/// Similar to [tokio::time::timeout] but more efficient.
+/// Wrap a future in a lazy timeout using the [configured threshold](fast_timeout_to_tokio_threshold).
 pub fn fast_timeout<T>(duration: Duration, future: T) -> Timeout<T, FastOrTokioTimeout>
 where
     T: Future,
@@ -150,7 +148,7 @@ where
     Timeout::new_with_callback(future, callback)
 }
 
-/// Similar to [tokio::time::sleep] but more efficient.
+/// Sleep using the shared timer, regardless of the timeout threshold.
 pub async fn fast_sleep(duration: Duration) {
     check_clock_thread(&TIMER_MANAGER);
     TIMER_MANAGER.register_timer(duration).poll().await

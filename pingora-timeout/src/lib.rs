@@ -14,24 +14,27 @@
 
 #![warn(clippy::all)]
 
-//! A drop-in replacement of [tokio::time::timeout] which is much more efficient.
+//! Lazy timeouts for asynchronous I/O.
 //!
-//! Similar to [tokio::time::timeout] but more efficient on busy concurrent IOs where timeouts are
-//! created and canceled very frequently.
+//! Both [`timeout()`] and [`tokio_timeout()`] poll the wrapped future first. If it completes
+//! immediately, they skip timer creation. Otherwise, the timeout duration starts when the
+//! future first returns [`Poll::Pending`]. Time before the first poll does not count toward
+//! the timeout.
 //!
-//! This crate provides the following optimizations
-//! - The timeouts lazily initializes their timer when the Future is pending for the first time.
-//! - There is no global lock for creating and cancelling timeouts.
-//! - Timeout timers are rounded to the next 10ms tick and timers are shared across all timeouts with the same deadline.
+//! [`timeout()`] uses Pingora's shared timers for short durations and can fall back to Tokio
+//! for long durations. [`tokio_timeout()`] always uses a Tokio timer when a delay is needed.
 //!
-//! Benchmark:
+//! # Benchmarks
 //!
-//! 438.302µs total, 4ns avg per iteration
+//! Run `cargo bench -p pingora-timeout --bench benchmark` from the workspace root.
+//! The first two groups compare both wrappers with [`tokio::time::timeout`].
 //!
-//! v.s. Tokio timeout():
+//! - **Ready on first poll** measures the path where both Pingora wrappers skip the timer.
+//! - **Pending once** includes a Tokio yield, timer initialization and cancellation when
+//!   the wrapped future completes.
 //!
-//! 10.716192ms total, 107ns avg per iteration
-//!
+//! The remaining groups measure timer creation and drop separately. None of these
+//! workloads measures how promptly an expired timer wakes its task.
 
 pub mod fast_timeout;
 pub mod timer;

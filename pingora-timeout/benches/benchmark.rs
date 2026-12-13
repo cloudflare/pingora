@@ -142,13 +142,13 @@ async fn main() {
     })
     .await;
 
-    println!("===========================");
+    println!("Timer creation and drop (single task)");
 
     let tm = pingora_timeout::timer::TimerManager::new();
     bench_timer(&tm);
     bench_tokio_timer();
 
-    println!("===========================");
+    println!("Timer creation and drop (four tasks)");
 
     let tm = Arc::new(tm);
     bench_multi_thread_timer(4, tm).await;
