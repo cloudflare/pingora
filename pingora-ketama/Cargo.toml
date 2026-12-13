@@ -6,6 +6,7 @@ authors = ["Pingora Team <pingora@cloudflare.com>"]
 license = "Apache-2.0"
 edition = "2021"
 repository = "https://github.com/cloudflare/pingora"
+readme.workspace = true
 categories = ["caching", "algorithms"]
 keywords = ["hash", "hashing", "consistent", "pingora"]
 

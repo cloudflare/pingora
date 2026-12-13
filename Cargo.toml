@@ -32,6 +32,9 @@ members = [
     "tinyufo",
 ]
 
+[workspace.package]
+readme = "README.md"
+
 [workspace.dependencies]
 bstr = "1.12.0"
 tokio = "1"
