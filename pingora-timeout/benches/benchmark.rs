@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use pingora_timeout::fast_timeout;
+use std::future::Future;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
@@ -20,34 +21,35 @@ use tokio::time::timeout as tokio_timeout;
 
 const LOOP_SIZE: u32 = 100000;
 
-async fn bench_lazy_tokio_timeout() -> u32 {
+async fn measure_timeout<F, E>(name: &str, make_timeout: impl Fn() -> F)
+where
+    F: Future<Output = Result<u32, E>>,
+    E: std::fmt::Debug,
+{
     let mut n = 0;
+    let before = Instant::now();
     for _ in 0..LOOP_SIZE {
-        let fut = async { 1 };
-        let to = pingora_timeout::tokio_timeout(Duration::from_secs(1), fut);
-        n += black_box(to).await.unwrap();
+        n += black_box(make_timeout()).await.unwrap();
     }
-    n
+    let elapsed = before.elapsed();
+    assert_eq!(n, LOOP_SIZE);
+    println!(
+        "{name} {elapsed:?} total, {:?} avg per iteration",
+        elapsed / LOOP_SIZE
+    );
 }
 
-async fn bench_tokio_timeout() -> u32 {
-    let mut n = 0;
-    for _ in 0..LOOP_SIZE {
-        let fut = async { 1 };
-        let to = tokio_timeout(Duration::from_secs(1), fut);
-        n += black_box(to).await.unwrap();
-    }
-    n
-}
-
-async fn bench_fast_timeout() -> u32 {
-    let mut n = 0;
-    for _ in 0..LOOP_SIZE {
-        let fut = async { 1 };
-        let to = fast_timeout::fast_timeout(Duration::from_secs(1), fut);
-        n += black_box(to).await.unwrap();
-    }
-    n
+async fn bench_timeouts<F: Future<Output = u32>>(work: impl Fn() -> F) {
+    let duration = Duration::from_secs(1);
+    measure_timeout("pingora lazy Tokio timeout", || {
+        pingora_timeout::tokio_timeout(duration, work())
+    })
+    .await;
+    measure_timeout("pingora fast timeout", || {
+        fast_timeout::fast_timeout(duration, work())
+    })
+    .await;
+    measure_timeout("tokio timeout", || tokio_timeout(duration, work())).await;
 }
 
 fn bench_tokio_timer() {
@@ -129,32 +131,16 @@ fn bench_timer(tm: &TimerManager) {
 
 #[tokio::main(worker_threads = 4)]
 async fn main() {
-    let before = Instant::now();
-    assert_eq!(bench_lazy_tokio_timeout().await, LOOP_SIZE);
-    let elapsed = before.elapsed();
-    println!(
-        "pingora lazy Tokio timeout {:?} total, {:?} avg per iteration",
-        elapsed,
-        elapsed / LOOP_SIZE
-    );
+    println!("Ready on first poll");
+    bench_timeouts(|| async { 1 }).await;
 
-    let before = Instant::now();
-    assert_eq!(bench_fast_timeout().await, LOOP_SIZE);
-    let elapsed = before.elapsed();
-    println!(
-        "pingora fast timeout {:?} total, {:?} avg per iteration",
-        elapsed,
-        elapsed / LOOP_SIZE
-    );
-
-    let before = Instant::now();
-    assert_eq!(bench_tokio_timeout().await, LOOP_SIZE);
-    let elapsed = before.elapsed();
-    println!(
-        "tokio timeout {:?} total, {:?} avg per iteration",
-        elapsed,
-        elapsed / LOOP_SIZE
-    );
+    // Pingora initializes the timer only after the wrapped future returns Pending.
+    println!("Pending once (includes Tokio yield)");
+    bench_timeouts(|| async {
+        tokio::task::yield_now().await;
+        1
+    })
+    .await;
 
     println!("===========================");
 
