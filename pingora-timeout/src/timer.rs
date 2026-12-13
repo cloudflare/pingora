@@ -273,11 +273,15 @@ mod tests {
     }
 
     #[test]
-    fn fractional_deadlines_round_up_to_the_next_tick() {
+    fn deadlines_round_to_the_first_tick_at_or_after_expiry() {
         let tick = RESOLUTION_DURATION;
         let ns = Duration::from_nanos(1);
-        assert_eq!(Time::from(tick - ns), Time::from(tick));
-        assert_eq!(Time::from(tick + ns), Time::from(tick * 2));
+        for deadline in [ns, tick - ns, tick, tick + ns, Duration::MAX] {
+            let rounded_ns = Time::from(deadline).0 * 1_000_000;
+            let requested_ns = deadline.as_nanos();
+            assert_eq!(rounded_ns % tick.as_nanos(), 0);
+            assert!((requested_ns..requested_ns + tick.as_nanos()).contains(&rounded_ns));
+        }
     }
 
     #[test]
