@@ -73,9 +73,12 @@ Both x86_64 and aarch64 architectures will be supported.
 
 Pingora keeps a rolling MSRV (minimum supported Rust version) policy of 6 months. This means we will accept PRs that upgrade the MSRV as long as the new Rust version used is at least 6 months old. However, we generally will not bump the highest MSRV across the workspace without a sufficiently compelling reason.
 
-Our current MSRV is 1.85.
+Pingora's default MSRV is 1.85. CI checks the workspace with default features on that version, excluding `pingora-foundations`.
 
-Currently not all crates enforce `rust-version` as it is possible to use some crates on lower versions.
+* `pingora-foundations` declares Rust 1.88 as its minimum.
+* The optional `dial9` feature in `pingora`, `pingora-core`, and `pingora-runtime` pulls in Metrique dependencies that require Rust 1.89 or later. Build with `--cfg tokio_unstable` when enabling this feature.
+
+Some crates may work on older Rust versions and omit `rust-version` from their manifests.
 
 ## Build Requirements
 
