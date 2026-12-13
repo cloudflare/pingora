@@ -273,6 +273,14 @@ mod tests {
     }
 
     #[test]
+    fn fractional_deadlines_round_up_to_the_next_tick() {
+        let tick = RESOLUTION_DURATION;
+        let ns = Duration::from_nanos(1);
+        assert_eq!(Time::from(tick - ns), Time::from(tick));
+        assert_eq!(Time::from(tick + ns), Time::from(tick * 2));
+    }
+
+    #[test]
     fn test_time() {
         let t: Time = 128.into(); // t will round to 130
         assert_eq!(t, Duration::from_millis(130).into());
@@ -280,14 +288,6 @@ mod tests {
         assert!(!t.not_after(129));
         assert!(t.not_after(130));
         assert!(t.not_after(131));
-    }
-
-    #[test]
-    fn fractional_deadlines_round_up_to_the_next_tick() {
-        let tick = RESOLUTION_DURATION;
-        let ns = Duration::from_nanos(1);
-        assert_eq!(Time::from(tick - ns), Time::from(tick));
-        assert_eq!(Time::from(tick + ns), Time::from(tick * 2));
     }
 
     #[tokio::test]
