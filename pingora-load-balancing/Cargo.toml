@@ -5,6 +5,7 @@ authors = ["Yuchen Wu <yuchen@cloudflare.com>"]
 license = "Apache-2.0"
 edition = "2021"
 repository = "https://github.com/cloudflare/pingora"
+readme.workspace = true
 categories = ["network-programming"]
 keywords = ["proxy", "pingora"]
 description = """

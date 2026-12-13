@@ -1,6 +1,6 @@
 # Pingora
 
-![Pingora banner image](./docs/assets/pingora_banner.png)
+![Pingora banner image](https://raw.githubusercontent.com/cloudflare/pingora/main/docs/assets/pingora_banner.png)
 
 ## What is Pingora
 Pingora is a Rust framework to [build fast, reliable and programmable networked systems](https://blog.cloudflare.com/pingora-open-source).
@@ -23,27 +23,38 @@ Pingora is battle tested as it has been serving more than 40 million Internet re
 
 # Getting started
 
-See our [quick starting guide](./docs/quick_start.md) to see how easy it is to build a load balancer.
+See our [quick starting guide](https://github.com/cloudflare/pingora/blob/main/docs/quick_start.md) to see how easy it is to build a load balancer.
 
-Our [user guide](./docs/user_guide/index.md) covers more topics such as how to configure and run Pingora servers, as well as how to build custom HTTP servers and proxy logic on top of Pingora's framework.
+Our [user guide](https://github.com/cloudflare/pingora/blob/main/docs/user_guide/index.md) covers more topics such as how to configure and run Pingora servers, as well as how to build custom HTTP servers and proxy logic on top of Pingora's framework.
 
-API docs are also available for all the crates.
+# Workspace crates
 
-# Notable crates in this workspace
-* Pingora: the "public facing" crate to build networked systems and proxies
-* Pingora-core: this crate defines the protocols, functionalities and basic traits
-* Pingora-foundations: Foundations telemetry integration for Pingora services
-* Pingora-proxy: the logic and APIs to build HTTP proxies
-* Pingora-error: the common error type used across Pingora crates
-* Pingora-http: the HTTP header definitions and APIs
-* Pingora-openssl & pingora-boringssl: SSL related extensions and APIs
-* Pingora-ketama: the [Ketama](https://github.com/RJ/ketama) consistent algorithm
-* Pingora-limits: efficient counting algorithms
-* Pingora-load-balancing: load balancing algorithm extensions for pingora-proxy
-* Pingora-memory-cache: Async in-memory caching with cache lock to prevent cache stampede
-* Pingora-s2n: SSL extensions and APIs related to s2n-tls
-* Pingora-timeout: A more efficient async timer system
-* TinyUfo: The caching algorithm behind pingora-memory-cache
+| Crate | Purpose |
+| --- | --- |
+| [pingora](https://docs.rs/pingora/) | Entry point for building network services and proxies |
+| [pingora-core](https://docs.rs/pingora-core/) | Network protocols and service traits |
+| [pingora-proxy](https://docs.rs/pingora-proxy/) | HTTP proxy APIs and traits |
+| [pingora-http](https://docs.rs/pingora-http/) | HTTP request and response headers |
+| [pingora-http-parser](https://github.com/cloudflare/pingora/tree/main/pingora-http-parser) | HTTP/1 parser compatibility layer |
+| [pingora-error](https://docs.rs/pingora-error/) | Shared error types and handling |
+| [pingora-load-balancing](https://docs.rs/pingora-load-balancing/) | Load balancing for HTTP proxies |
+| [pingora-ketama](https://docs.rs/pingora-ketama/) | [Ketama](https://github.com/RJ/ketama) consistent hashing |
+| [pingora-pool](https://docs.rs/pingora-pool/) | Connection pooling and reuse |
+| [pingora-limits](https://docs.rs/pingora-limits/) | Rate limiting and event frequency estimation |
+| [pingora-runtime](https://docs.rs/pingora-runtime/) | Multithreaded Tokio runtime with optional work stealing |
+| [pingora-timeout](https://docs.rs/pingora-timeout/) | Async timers and timeouts for Tokio |
+| [pingora-cache](https://docs.rs/pingora-cache/) | HTTP caching for proxies |
+| [pingora-header-serde](https://docs.rs/pingora-header-serde/) | HTTP header serialization and compression |
+| [pingora-memory-cache](https://docs.rs/pingora-memory-cache/) | Async in-memory cache with cache stampede protection |
+| [pingora-lru](https://docs.rs/pingora-lru/) | Concurrent LRU cache with persistence |
+| [TinyUFO](https://docs.rs/TinyUFO/) | In-memory cache with TinyLFU admission and S3-FIFO eviction |
+| [pingora-openssl](https://docs.rs/pingora-openssl/) | Async OpenSSL APIs |
+| [pingora-boringssl](https://docs.rs/pingora-boringssl/) | Async BoringSSL APIs |
+| [pingora-s2n](https://docs.rs/pingora-s2n/) | Async s2n-tls APIs |
+| [pingora-rustls](https://docs.rs/pingora-rustls/) | Async rustls APIs |
+| [pingora-foundations](https://docs.rs/pingora-foundations/) | Foundations telemetry integration |
+| [pingora-prometheus](https://docs.rs/pingora-prometheus/) | HTTP server for Prometheus metrics |
+| [pingora-test-utils](https://github.com/cloudflare/pingora/tree/main/pingora-test-utils) | Test utilities for services and libraries |
 
 Note that Pingora proxy integration with caching should be considered experimental, and as such APIs related to caching are currently highly volatile.
 
@@ -78,7 +89,7 @@ libraries that must be satisfied in order to build them:
 [Perl 5]:https://www.perl.org/
 
 # Contributing
-Please see our [contribution guidelines](./.github/CONTRIBUTING.md).
+Please see our [contribution guidelines](https://github.com/cloudflare/pingora/blob/main/.github/CONTRIBUTING.md).
 
 # License
-This project is Licensed under [Apache License, Version 2.0](./LICENSE).
+This project is Licensed under [Apache License, Version 2.0](https://github.com/cloudflare/pingora/blob/main/LICENSE).
