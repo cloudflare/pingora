@@ -1,6 +1,6 @@
 use pingora_ketama::{Bucket, Continuum};
 
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use rand::{
     distr::{Alphanumeric, SampleString},
     rng,
@@ -30,13 +30,21 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     let _profiler = dhat::Profiler::new_heap();
 
     c.bench_function("create_continuum", |b| {
-        b.iter(|| Continuum::new(&buckets()))
+        b.iter_batched_ref(
+            buckets,
+            |buckets| Continuum::new(buckets),
+            BatchSize::LargeInput,
+        )
     });
 
     c.bench_function("continuum_hash", |b| {
         let continuum = Continuum::new(&buckets());
 
-        b.iter(|| continuum.node(random_string().as_bytes()))
+        b.iter_batched_ref(
+            random_string,
+            |key| continuum.node(key.as_bytes()),
+            BatchSize::SmallInput,
+        )
     });
 }
 
