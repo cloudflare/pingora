@@ -23,7 +23,15 @@ fn make_dist(n: usize, hot_count: usize, hot_weight: usize) -> WeightedIndex<usi
     WeightedIndex::new(&weights).unwrap()
 }
 
-fn make_lru(items: usize) -> (AsyncLru<u64, SHARDS>, Runtime, watch::Sender<bool>) {
+// Fields drop in declaration order. Stop and join the actors before releasing
+// the last map handle so a teardown panic reaches Criterion on this thread.
+struct BenchLru {
+    _shutdown: watch::Sender<bool>,
+    _runtime: Runtime,
+    lru: Arc<AsyncLru<u64, SHARDS>>,
+}
+
+fn make_lru(items: usize) -> BenchLru {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -50,7 +58,11 @@ fn make_lru(items: usize) -> (AsyncLru<u64, SHARDS>, Runtime, watch::Sender<bool
         })
         .sum();
     assert_eq!(weight, items);
-    (lru, rt, shutdown_tx)
+    BenchLru {
+        _shutdown: shutdown_tx,
+        _runtime: rt,
+        lru: Arc::new(lru),
+    }
 }
 
 // Criterion reports one operation per iteration. Split the full range so the
@@ -72,13 +84,12 @@ fn bench_peek(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
 
         group.bench_with_input(BenchmarkId::new("Lru", threads), &threads, |b, &threads| {
-            let (lru, _rt, _shutdown) = make_lru(ITEMS);
-            let lru = Arc::new(lru);
+            let bench = make_lru(ITEMS);
             b.iter_custom(|iters| {
                 let barrier = Arc::new(Barrier::new(threads));
                 let handles: Vec<_> = (0..threads)
                     .map(|worker| {
-                        let lru = Arc::clone(&lru);
+                        let lru = Arc::clone(&bench.lru);
                         let dist = Arc::clone(&dist);
                         let barrier = Arc::clone(&barrier);
                         let range = worker_range(iters, threads, worker);
@@ -115,13 +126,12 @@ fn bench_promote(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
 
         group.bench_with_input(BenchmarkId::new("Lru", threads), &threads, |b, &threads| {
-            let (lru, _rt, _shutdown) = make_lru(ITEMS);
-            let lru = Arc::new(lru);
+            let bench = make_lru(ITEMS);
             b.iter_custom(|iters| {
                 let barrier = Arc::new(Barrier::new(threads));
                 let handles: Vec<_> = (0..threads)
                     .map(|worker| {
-                        let lru = Arc::clone(&lru);
+                        let lru = Arc::clone(&bench.lru);
                         let dist = Arc::clone(&dist);
                         let barrier = Arc::clone(&barrier);
                         let range = worker_range(iters, threads, worker);
@@ -158,13 +168,12 @@ fn bench_mixed(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
 
         group.bench_with_input(BenchmarkId::new("Lru", threads), &threads, |b, &threads| {
-            let (lru, _rt, _shutdown) = make_lru(ITEMS);
-            let lru = Arc::new(lru);
+            let bench = make_lru(ITEMS);
             b.iter_custom(|iters| {
                 let barrier = Arc::new(Barrier::new(threads));
                 let handles: Vec<_> = (0..threads)
                     .map(|worker| {
-                        let lru = Arc::clone(&lru);
+                        let lru = Arc::clone(&bench.lru);
                         let dist = Arc::clone(&dist);
                         let barrier = Arc::clone(&barrier);
                         let range = worker_range(iters, threads, worker);
@@ -205,13 +214,12 @@ fn bench_throughput(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
 
         group.bench_with_input(BenchmarkId::new("Lru", threads), &threads, |b, &threads| {
-            let (lru, _rt, _shutdown) = make_lru(ITEMS);
-            let lru = Arc::new(lru);
+            let bench = make_lru(ITEMS);
             b.iter_custom(|iters| {
                 let barrier = Arc::new(Barrier::new(threads));
                 let handles: Vec<_> = (0..threads)
                     .map(|worker| {
-                        let lru = Arc::clone(&lru);
+                        let lru = Arc::clone(&bench.lru);
                         let dist = Arc::clone(&dist);
                         let barrier = Arc::clone(&barrier);
                         let range = worker_range(iters, threads, worker);
