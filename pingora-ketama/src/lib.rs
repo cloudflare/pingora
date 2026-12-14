@@ -236,60 +236,114 @@ impl RingBuilder {
     }
 }
 
+/// Number of MSB bits used for the radix-prefix lookup table (4096 buckets = ~16 KiB).
+const PREFIX_BITS: u32 = 12;
+const PREFIX_BUCKETS: usize = 1 << PREFIX_BITS;
+const PREFIX_SHIFT: u32 = 32 - PREFIX_BITS;
+/// Minimum ring size before building a prefix table.
+const PREFIX_MIN_RING_LEN: usize = 1024;
+
+fn build_prefix<T>(ring: &[T], hash_fn: impl Fn(&T) -> u32) -> Box<[u32]> {
+    if ring.len() < PREFIX_MIN_RING_LEN {
+        return Box::new([]);
+    }
+    let mut prefix = vec![0u32; PREFIX_BUCKETS + 1];
+    let mut bucket = 0usize;
+    for (idx, item) in ring.iter().enumerate() {
+        let b = (hash_fn(item) >> PREFIX_SHIFT) as usize;
+        while bucket <= b {
+            prefix[bucket] = idx as u32;
+            bucket += 1;
+        }
+    }
+    let len = ring.len() as u32;
+    while bucket <= PREFIX_BUCKETS {
+        prefix[bucket] = len;
+        bucket += 1;
+    }
+    prefix.into_boxed_slice()
+}
+
+#[inline]
+fn search_with_prefix<T>(
+    ring: &[T],
+    prefix: &[u32],
+    hash: u32,
+    hash_fn: impl Fn(&T) -> u32,
+) -> usize {
+    let idx = if prefix.len() == PREFIX_BUCKETS + 1 {
+        let b = (hash >> PREFIX_SHIFT) as usize;
+        let start = prefix[b] as usize;
+        let end = prefix[b + 1] as usize;
+        start + ring[start..end].partition_point(|p| hash_fn(p) < hash)
+    } else {
+        ring.partition_point(|p| hash_fn(p) < hash)
+    };
+    if idx == ring.len() {
+        0
+    } else {
+        idx
+    }
+}
+
 impl From<RingBuilder> for VersionedRing {
     fn from(ring: RingBuilder) -> Self {
         match ring {
-            RingBuilder::V1(ring) => VersionedRing::V1(ring.into_boxed_slice()),
+            RingBuilder::V1(ring) => {
+                let ring = ring.into_boxed_slice();
+                let prefix = build_prefix(&ring, |p| p.hash);
+                VersionedRing::V1 { ring, prefix }
+            }
             #[cfg(feature = "v2")]
-            RingBuilder::V2(ring) => VersionedRing::V2(ring.into_boxed_slice()),
+            RingBuilder::V2(ring) => {
+                let ring = ring.into_boxed_slice();
+                let prefix = build_prefix(&ring, |p| p.hash());
+                VersionedRing::V2 { ring, prefix }
+            }
         }
     }
 }
 
 enum VersionedRing {
-    V1(Box<[PointV1]>),
+    V1 {
+        ring: Box<[PointV1]>,
+        prefix: Box<[u32]>,
+    },
     #[cfg(feature = "v2")]
-    V2(Box<[PointV2]>),
+    V2 {
+        ring: Box<[PointV2]>,
+        prefix: Box<[u32]>,
+    },
 }
 
 impl VersionedRing {
     /// Find the associated index for the given input.
+    #[inline]
     pub fn node_idx(&self, hash: u32) -> usize {
-        // The `Result` returned here is either a match or the error variant
-        // returns where the value would be inserted.
-        let search_result = match self {
-            VersionedRing::V1(ring) => ring.binary_search_by(|p| p.hash.cmp(&hash)),
+        match self {
+            VersionedRing::V1 { ring, prefix } => {
+                search_with_prefix(ring, prefix, hash, |p| p.hash)
+            }
             #[cfg(feature = "v2")]
-            VersionedRing::V2(ring) => ring.binary_search_by(|p| p.hash().cmp(&hash)),
-        };
-
-        match search_result {
-            Ok(i) => i,
-            Err(i) => {
-                // We wrap around to the front if this value would be
-                // inserted at the end.
-                if i == self.len() {
-                    0
-                } else {
-                    i
-                }
+            VersionedRing::V2 { ring, prefix } => {
+                search_with_prefix(ring, prefix, hash, |p| p.hash())
             }
         }
     }
 
     pub fn get(&self, index: usize) -> Option<usize> {
         match self {
-            VersionedRing::V1(ring) => ring.get(index).map(|p| p.node as usize),
+            VersionedRing::V1 { ring, .. } => ring.get(index).map(|p| p.node as usize),
             #[cfg(feature = "v2")]
-            VersionedRing::V2(ring) => ring.get(index).map(|p| p.node() as usize),
+            VersionedRing::V2 { ring, .. } => ring.get(index).map(|p| p.node() as usize),
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
-            VersionedRing::V1(ring) => ring.len(),
+            VersionedRing::V1 { ring, .. } => ring.len(),
             #[cfg(feature = "v2")]
-            VersionedRing::V2(ring) => ring.len(),
+            VersionedRing::V2 { ring, .. } => ring.len(),
         }
     }
 }
@@ -312,7 +366,10 @@ impl Continuum {
     pub fn new_with_version(buckets: &[Bucket], version: Version) -> Self {
         if buckets.is_empty() {
             return Continuum {
-                ring: VersionedRing::V1(Box::new([])),
+                ring: VersionedRing::V1 {
+                    ring: Box::new([]),
+                    prefix: Box::new([]),
+                },
                 addrs: Box::new([]),
             };
         }
@@ -617,5 +674,44 @@ mod tests {
         assert_eq!(iter.next(), Some(&get_sockaddr("[::1]:7778")));
         assert_eq!(iter.next(), Some(&get_sockaddr("[::1]:7777")));
         assert_eq!(iter.next(), Some(&get_sockaddr("[::1]:7779")));
+    }
+
+    #[test]
+    fn prefix_matches_binary_search_exhaustively() {
+        let buckets: Vec<Bucket> = (1..101)
+            .map(|i| Bucket::new(format!("127.0.0.{i}:6443").parse().unwrap(), 1))
+            .collect();
+        let c = Continuum::new(&buckets);
+        let ring = match &c.ring {
+            super::VersionedRing::V1 { ring, .. } => ring,
+            #[cfg(feature = "v2")]
+            _ => panic!("expected V1 ring"),
+        };
+
+        let ref_lookup = |h: u32| -> usize {
+            match ring.binary_search_by(|p| p.hash.cmp(&h)) {
+                Ok(i) => i,
+                Err(i) if i == ring.len() => 0,
+                Err(i) => i,
+            }
+        };
+
+        // Boundary hashes around every point + 0 + u32::MAX
+        for p in ring.iter() {
+            for h in [p.hash.saturating_sub(1), p.hash, p.hash.saturating_add(1)] {
+                assert_eq!(c.ring.node_idx(h), ref_lookup(h), "mismatch at hash={h}");
+            }
+        }
+        assert_eq!(c.ring.node_idx(0), ref_lookup(0));
+        assert_eq!(c.ring.node_idx(u32::MAX), ref_lookup(u32::MAX));
+
+        // 100,000 deterministic pseudo-random hashes across the full u32 space
+        let mut x: u32 = 0x9e37_79b9;
+        for _ in 0..100_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            assert_eq!(c.ring.node_idx(x), ref_lookup(x), "mismatch at hash={x}");
+        }
     }
 }
