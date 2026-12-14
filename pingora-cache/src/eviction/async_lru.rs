@@ -231,13 +231,6 @@ impl<const N: usize> Manager<N> {
         de.deserialize_seq(visitor)
             .or_err(InternalError, "when deserializing async LRU")
     }
-
-    /// Insert deserialized items into the LRU at the tail.
-    fn load_shard(&self, items: Vec<(CacheEntryKey, usize)>) {
-        for (key, weight) in items {
-            self.lru.insert_tail(key, weight);
-        }
-    }
 }
 
 struct CollectItems;
@@ -352,10 +345,27 @@ impl<const N: usize> EvictionManager for Manager<N> {
     /// Each file is deserialized from MessagePack, and the resulting items are
     /// inserted at the tail of the LRU.
     async fn load(&self, dir_path: &str) -> Result<()> {
-        persistence::load_shards(dir_path, FILE_NAME, N, |_i, data| {
-            Self::deserialize_shard(data).map(|items| self.load_shard(items))
+        let mut pending = vec![false; N];
+        persistence::load_shards(dir_path, FILE_NAME, N, |_, data| -> Result<()> {
+            for (key, weight) in Self::deserialize_shard(data)? {
+                let shard = self.lru.insert_tail(key, weight);
+                pending[shard] = true;
+            }
+            Ok(())
         })
         .await;
+
+        // A weight query follows all queued inserts on the destination shard,
+        // so reads immediately after load see the restored entries.
+        for (shard, queued) in pending.into_iter().enumerate() {
+            if queued {
+                self.shard_weight(shard)
+                    .await
+                    .or_err_with(InternalError, || {
+                        format!("async LRU shard {shard} unavailable during load")
+                    })?;
+            }
+        }
         Ok(())
     }
 }
@@ -436,7 +446,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_after_shutdown_preserves_previous_snapshot() {
+    async fn shutdown_preserves_previous_snapshot_and_rejects_restore() {
         let dir = std::env::temp_dir().join(format!(
             "pingora-async-lru-shutdown-{}-{}",
             std::process::id(),
@@ -463,16 +473,18 @@ mod tests {
 
         shutdown.send(true).unwrap();
         shutdown.closed().await;
-        let result = manager.save(path).await;
+        let save_result = manager.save(path).await;
+        let load_result = manager.load(path).await;
 
         let (_shutdown, rx) = tokio::sync::watch::channel(false);
         let restored = build(rx);
         restored.load(path).await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
-        assert_eq!(restored.shard_weight(0).await, Some(7));
+        assert_eq!(restored.total_size(), 7);
         assert_eq!(restored.peek_weight(&CacheEntryKey::key_only(key)), Some(7));
-        assert!(result.is_err());
+        assert!(save_result.is_err());
+        assert!(load_result.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
