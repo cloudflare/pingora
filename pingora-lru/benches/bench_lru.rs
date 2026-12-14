@@ -240,7 +240,7 @@ fn main() {
     );
 
     // Large (~500K items/shard, ~1.5GB heap)
-    if std::env::var("BENCH_LARGE").is_ok() {
+    if std::env::var("BENCH_LARGE").as_deref() == Ok("1") {
         bench_config("Large (500K/shard, 10% hot)", 16_000_000, 32, 10, 100);
     } else {
         println!("\n=== Skipping large bench (set BENCH_LARGE=1 to enable) ===");
