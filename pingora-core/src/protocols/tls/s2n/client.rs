@@ -16,9 +16,9 @@
 
 use crate::protocols::tls::{AutoFlushableStream, S2NConnectionBuilder, TlsStream};
 use crate::protocols::IO;
-use pingora_error::ErrorType::TLSHandshakeFailure;
+use pingora_error::ErrorType::{InvalidCert, TLSHandshakeFailure};
 use pingora_error::{Error, Result};
-use pingora_s2n::TlsConnector;
+use pingora_s2n::{S2NError, S2NErrorType, TlsConnector};
 use std::time::Instant;
 
 // Perform the TLS handshake for the given connection with the given configuration
@@ -37,11 +37,23 @@ pub async fn handshake<S: IO>(
         .await
         .map_err(|e| {
             let context = format!("TLS connect() failed: {e}, SNI: {domain}");
-            Error::explain(TLSHandshakeFailure, context)
+            // As with the other TLS backends, a rejected server certificate has its own type.
+            let etype = if cert_rejected(&e) {
+                InvalidCert
+            } else {
+                TLSHandshakeFailure
+            };
+            Error::explain(etype, context)
         })?;
 
     // Disable auto-flush to not interfere with write buffering going forward.
     let handshake_duration = handshake_start.elapsed();
     s2n_stream.get_mut().set_auto_flush(false);
     Ok(TlsStream::from_s2n_stream(s2n_stream, handshake_duration))
+}
+
+/// Whether the handshake failed because the server certificate was rejected. s2n names those
+/// protocol errors `S2N_ERR_CERT_*`; its other certificate errors are usage errors.
+fn cert_rejected(e: &S2NError) -> bool {
+    e.kind() == S2NErrorType::ProtocolError && e.name().starts_with("S2N_ERR_CERT_")
 }

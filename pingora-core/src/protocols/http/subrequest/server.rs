@@ -33,6 +33,7 @@
 //! actual underlying stream, only transient channels per request.
 
 use bytes::Bytes;
+use futures::FutureExt;
 use http::HeaderValue;
 use http::{header, header::AsHeaderName, HeaderMap, Method};
 use log::{debug, trace, warn};
@@ -677,16 +678,23 @@ impl HttpSession {
         }
     }
 
-    /// Checks one time if the client is gone. This function does not read.
+    /// Checks one time if the client is gone. This polls [`Self::wait_downstream_gone`] one time,
+    /// so the two apply the same rules.
+    pub fn downstream_gone(&self) -> Option<DownstreamGone> {
+        tokio::task::unconstrained(self.wait_downstream_gone()).now_or_never()
+    }
+
+    /// Waits until the client is gone. This function does not read, and it never returns for a
+    /// client that stays.
     ///
     /// It returns [`DownstreamGone::StreamReset`] once the client drops the response receiver
     /// ([`SubrequestHandle::rx`]), and after [`Self::shutdown`], because no response can reach the
     /// client any more.
-    pub fn downstream_gone(&self) -> Option<DownstreamGone> {
-        self.tx
-            .as_ref()
-            .is_none_or(|tx| tx.is_closed())
-            .then_some(DownstreamGone::StreamReset)
+    pub async fn wait_downstream_gone(&self) -> DownstreamGone {
+        if let Some(tx) = &self.tx {
+            tx.closed().await;
+        }
+        DownstreamGone::StreamReset
     }
 
     /// Make [`Self::idle`] treat the client as gone only once it drops the response receiver
@@ -1386,6 +1394,18 @@ mod tests_stream {
         assert_eq!(session.downstream_gone(), Some(DownstreamGone::StreamReset));
         let queued = session.rx.as_mut().unwrap().try_recv();
         assert!(matches!(queued, Ok(HttpTask::Done)));
+    }
+
+    #[tokio::test]
+    async fn wait_downstream_gone_ends_when_the_response_receiver_drops() {
+        let (session, handle) = build_req().await;
+        let rx = handle.rx;
+        // `join!` polls the wait before the client leaves.
+        let (gone, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), session.wait_downstream_gone()),
+            async move { drop(rx) }
+        );
+        assert_eq!(gone.unwrap(), DownstreamGone::StreamReset);
     }
 
     #[tokio::test(start_paused = true)]

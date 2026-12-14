@@ -348,12 +348,27 @@ where
                 },
 
                 body = rx.recv(), if !request_done => {
+                    // Only the end of the upgraded body (`UpgradedBody`), the downstream going
+                    // away (a dropped sender) or an unexpected task ends the request direction
+                    // of an upgraded connection. A plain `Body` task is the request's own
+                    // (pre-upgrade) body. For an empty request (a websocket GET) the downstream
+                    // queues its end before this loop starts, so the 101 can be read first. The
+                    // same holds for a body that is still being sent when the 101 arrives. That
+                    // end must not be taken for the end of the upgraded stream, or the
+                    // connection closes right after the 101.
+                    let pre_upgrade_end = matches!(body, Some(HttpTask::Body(_, true)));
                     match send_body_to1(client_session, body).await {
                         Ok(send_done) => {
                             request_done = send_done;
                             // An upgraded request is terminated when either side is done
                             if request_done && client_session.was_upgraded() {
-                                response_done = true;
+                                if pre_upgrade_end {
+                                    // continue receiving the upgraded body, as when this end
+                                    // is handled before the 101
+                                    request_done = false;
+                                } else {
+                                    response_done = true;
+                                }
                             }
                         },
                         Err(e) => {
@@ -1881,5 +1896,200 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("failed:  "), "{message}");
+    }
+
+    async fn read_until_head_end(stream: &mut tokio::io::DuplexStream) {
+        use tokio::io::AsyncReadExt;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+    }
+
+    // For a request without a body, the downstream half queues `Body(None, true)` before the
+    // duplex loop starts, so the upstream half may read the 101 first. That pre-upgrade end of
+    // body must not end the upgraded stream.
+    #[tokio::test]
+    async fn upgraded_stream_survives_request_end_handled_after_101() {
+        use tokio::io::AsyncReadExt;
+        let proxy = HttpProxy::new(ResponseFilter101, Arc::new(ServerConf::default()));
+        let (stream, mut upstream) = tokio::io::duplex(1024);
+        let mut client = HttpSessionV1::new(Box::new(stream));
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header("Host", "example.com").unwrap();
+        req.insert_header("Upgrade", "websocket").unwrap();
+        req.insert_header("Connection", "Upgrade").unwrap();
+        client.write_request_header(Box::new(req)).await.unwrap();
+        read_until_head_end(&mut upstream).await;
+        upstream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            .await
+            .unwrap();
+
+        let (to_downstream, mut from_upstream) = mpsc::channel(4);
+        let (to_upstream, from_downstream) = mpsc::channel(4);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let upstream_half =
+            proxy.proxy_handle_upstream(&mut client, to_downstream, from_downstream, pipe_state);
+
+        let driver = async move {
+            // The 101 is read before the request's end of body is handled.
+            let header = from_upstream.recv().await.unwrap();
+            assert!(matches!(header, HttpTask::Header(..)), "{header:?}");
+            to_upstream.send(HttpTask::Body(None, true)).await.unwrap();
+            let sent = to_upstream
+                .send(HttpTask::UpgradedBody(
+                    Some(Bytes::from_static(b"ping")),
+                    false,
+                ))
+                .await;
+            assert!(
+                sent.is_ok(),
+                "the upgraded stream ended on the pre-upgrade end of body"
+            );
+            let mut buf = [0u8; 4];
+            time::timeout(Duration::from_secs(5), upstream.read_exact(&mut buf))
+                .await
+                .expect("the upgraded body was not forwarded upstream")
+                .unwrap();
+            assert_eq!(&buf, b"ping");
+            // The downstream closing the upgraded stream still ends it.
+            to_upstream
+                .send(HttpTask::UpgradedBody(None, true))
+                .await
+                .unwrap();
+            (from_upstream, upstream)
+        };
+
+        let (result, _keep) = tokio::join!(upstream_half, driver);
+        result.unwrap();
+    }
+
+    /// The end of a bodyless upgrade request's body reaches the upstream half after it read the
+    /// 101, and the tunnel stays open.
+    #[tokio::test]
+    async fn upgrade_tunnel_stays_open_when_request_body_ends_after_101() {
+        assert_upgrade_tunnel_relays_data(None, false).await;
+    }
+
+    /// The end of a bodyless upgrade request's body reaches the upstream half before the 101, and
+    /// the tunnel stays open.
+    #[tokio::test]
+    async fn upgrade_tunnel_stays_open_when_request_body_ends_before_101() {
+        assert_upgrade_tunnel_relays_data(None, true).await;
+    }
+
+    /// The body of an upgrade request reaches the upstream half after it read the 101. The
+    /// upstream gets that body before the tunnel data, and the tunnel stays open.
+    #[tokio::test]
+    async fn upgrade_tunnel_stays_open_when_request_body_is_sent_after_101() {
+        assert_upgrade_tunnel_relays_data(Some(b"body"), false).await;
+    }
+
+    /// Drive the upstream half through an upgrade of a request with the body `request_body`, or
+    /// without a body if it is `None`, with the end of that body taken before or after the 101.
+    /// Check that the upstream gets the body before the tunnel data, and that the tunnel relays
+    /// data both ways until the downstream ends it.
+    async fn assert_upgrade_tunnel_relays_data(
+        request_body: Option<&'static [u8]>,
+        request_body_ends_before_101: bool,
+    ) {
+        let (upstream, mut origin) = tokio::io::duplex(4096);
+        let mut client_session = HttpSessionV1::new(Box::new(upstream));
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        request.insert_header("upgrade", "websocket").unwrap();
+        request.insert_header("connection", "Upgrade").unwrap();
+        if let Some(body) = request_body {
+            request.insert_header("content-length", body.len()).unwrap();
+        }
+        client_session
+            .write_request_header(Box::new(request))
+            .await
+            .unwrap();
+
+        let proxy = HttpProxy::new(
+            AbandonmentSignalProxy::default(),
+            Arc::new(ServerConf::default()),
+        );
+        let (tx_upstream, mut rx_upstream) = mpsc::channel(TASK_BUFFER_SIZE);
+        // A single slot, so that the slot frees once the upstream half took the task in it.
+        let (tx_downstream, rx_downstream) = mpsc::channel(1);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let proxy_loop = proxy.proxy_handle_upstream(
+            &mut client_session,
+            tx_upstream,
+            rx_downstream,
+            pipe_state,
+        );
+        tokio::pin!(proxy_loop);
+
+        let request_body_end = || HttpTask::Body(request_body.map(Bytes::from_static), true);
+        let tunnel = async {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(origin.read_u8().await.unwrap());
+            }
+            if request_body_ends_before_101 {
+                tx_downstream.send(request_body_end()).await.unwrap();
+                // The slot frees once the upstream half took the end.
+                drop(tx_downstream.reserve().await.unwrap());
+            }
+            origin
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            // The upstream half forwards the 101 once it read it.
+            let Some(HttpTask::Header(header, _)) = rx_upstream.recv().await else {
+                panic!("expected the 101 header");
+            };
+            assert_eq!(header.status, 101);
+            if !request_body_ends_before_101 {
+                tx_downstream.send(request_body_end()).await.unwrap();
+            }
+
+            tx_downstream
+                .send(HttpTask::UpgradedBody(
+                    Some(Bytes::from_static(b"ping")),
+                    false,
+                ))
+                .await
+                .unwrap();
+            let mut body = vec![0; request_body.map_or(0, <[u8]>::len)];
+            origin.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, request_body.unwrap_or_default());
+            let mut ping = [0; 4];
+            origin.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+
+            origin.write_all(b"pong").await.unwrap();
+            let Some(HttpTask::UpgradedBody(Some(pong), _)) = rx_upstream.recv().await else {
+                panic!("expected the upgraded response body");
+            };
+            assert_eq!(pong, "pong");
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut proxy_loop => {
+                    panic!("the upstream half ended the tunnel before relaying data: {result:?}")
+                }
+                () = tunnel => {}
+            }
+        })
+        .await
+        .expect("the tunnel did not relay data both ways");
+
+        tx_downstream
+            .send(HttpTask::UpgradedBody(None, true))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), proxy_loop)
+            .await
+            .expect("the upstream half did not finish when the downstream ended the tunnel")
+            .expect("the tunnel ended cleanly");
     }
 }

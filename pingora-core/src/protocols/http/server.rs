@@ -23,6 +23,7 @@ use super::HttpTask;
 use crate::custom_session;
 use crate::protocols::{Digest, SocketAddr, Stream};
 use bytes::{Bytes, BytesMut};
+use futures::FutureExt;
 use http::HeaderValue;
 use http::{header::AsHeaderName, HeaderMap};
 use pingora_error::{Error, ErrorType, Result};
@@ -52,7 +53,8 @@ impl ReusableHttpStream {
     }
 }
 
-/// Why [`Session::downstream_gone`] found that the client is gone.
+/// Why [`Session::downstream_gone`] or [`Session::wait_downstream_gone`] found that the client is
+/// gone.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownstreamGone {
@@ -82,6 +84,8 @@ impl DownstreamGone {
 }
 
 /// HTTP server session object for both HTTP/1.x and HTTP/2
+// One Session per request, so boxing SessionV1 would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum Session<CS = ()>
 where
     CS: SessionCustom,
@@ -809,19 +813,37 @@ where
     }
 
     /// Checks one time if the client is gone. This function does not wait and does not read
-    /// request data.
+    /// request data: for HTTP/2, subrequest and custom sessions, it polls the session's wait one
+    /// time and drops it.
     ///
-    /// If the check does not find that the client is gone, it returns `None`. For the rules of
-    /// each session type, see [`super::v1::server::HttpSession::downstream_gone`],
-    /// [`super::v2::server::HttpSession::downstream_gone`],
-    /// [`super::subrequest::server::HttpSession::downstream_gone`] and
-    /// [`super::custom::server::Session::downstream_gone`].
+    /// It applies the rules of [`Self::wait_downstream_gone`] to what the session shows now. If
+    /// the check does not find that the client is gone, it returns `None`. It ignores Tokio's
+    /// cooperative budget, so a task that has spent its budget still gets an answer.
     pub fn downstream_gone(&mut self) -> Option<DownstreamGone> {
         match self {
             Self::H1(s) => s.downstream_gone(),
             Self::H2(s) => s.downstream_gone(),
             Self::Subrequest(s) => s.downstream_gone(),
-            Self::Custom(s) => s.downstream_gone(),
+            // `now_or_never` polls the session's wait one time and drops it if it is pending.
+            // The wait may poll resources that count against the budget.
+            Self::Custom(s) => tokio::task::unconstrained(s.wait_downstream_gone()).now_or_never(),
+        }
+    }
+
+    /// Waits until the client is gone. It never returns for a client that stays, and dropping
+    /// the future is safe.
+    ///
+    /// For the rules of each session type, see
+    /// [`super::v1::server::HttpSession::wait_downstream_gone`],
+    /// [`super::v2::server::HttpSession::wait_downstream_gone`],
+    /// [`super::subrequest::server::HttpSession::wait_downstream_gone`] and
+    /// [`super::custom::server::Session::wait_downstream_gone`].
+    pub async fn wait_downstream_gone(&mut self) -> DownstreamGone {
+        match self {
+            Self::H1(s) => s.wait_downstream_gone().await,
+            Self::H2(s) => s.wait_downstream_gone().await,
+            Self::Subrequest(s) => s.wait_downstream_gone().await,
+            Self::Custom(s) => s.wait_downstream_gone().await,
         }
     }
 
@@ -1284,11 +1306,38 @@ mod tests {
         assert!(after_write);
     }
 
+    /// The default wait of a custom session ends when its idle read fails after the wait starts,
+    /// but only once the body is read.
+    #[tokio::test]
+    async fn custom_default_wait_uses_the_idle_read() {
+        for body_done in [true, false] {
+            let (close, idle_close) = tokio::sync::oneshot::channel::<()>();
+            let mut custom = ProxyTaskCustom::new();
+            custom.body_done = body_done;
+            custom.idle_close = Some(idle_close);
+            let mut session = Session::new_custom(custom);
+            assert_eq!(session.downstream_gone(), None);
+            // `join!` polls the wait before the client leaves.
+            let (gone, ()) = tokio::join!(
+                tokio::time::timeout(Duration::from_millis(200), session.wait_downstream_gone()),
+                async move { drop(close) }
+            );
+            if body_done {
+                assert_eq!(gone.unwrap(), DownstreamGone::Closed);
+            } else {
+                assert!(gone.is_err(), "the wait ended before the body: {gone:?}");
+            }
+        }
+    }
+
     struct ProxyTaskCustom {
         header: RequestHeader,
         enabled: bool,
         tasks: Vec<HttpTask>,
         shutdown_calls: Arc<Mutex<Vec<String>>>,
+        body_done: bool,
+        /// The idle read fails with `ConnectionClosed` once the sender drops.
+        idle_close: Option<tokio::sync::oneshot::Receiver<()>>,
     }
 
     impl ProxyTaskCustom {
@@ -1298,6 +1347,8 @@ mod tests {
                 enabled: false,
                 tasks: Vec::new(),
                 shutdown_calls: Arc::new(Mutex::new(Vec::new())),
+                body_done: false,
+                idle_close: None,
             }
         }
 
@@ -1422,7 +1473,7 @@ mod tests {
         }
 
         fn is_body_done(&mut self) -> bool {
-            unreachable!("not used by proxy task dispatch test")
+            self.body_done
         }
 
         async fn finish(&mut self) -> Result<()> {
@@ -1434,7 +1485,12 @@ mod tests {
         }
 
         async fn read_body_or_idle(&mut self, _no_body_expected: bool) -> Result<Option<Bytes>> {
-            unreachable!("not used by proxy task dispatch test")
+            let close = self
+                .idle_close
+                .as_mut()
+                .expect("the test sets an idle close");
+            let _ = close.await;
+            Error::e_explain(ErrorType::ConnectionClosed, "the client closed")
         }
 
         fn body_bytes_sent(&self) -> usize {

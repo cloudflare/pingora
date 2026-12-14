@@ -17,11 +17,12 @@ use crate::protocols::raw_connect::ProxyDigest;
 use crate::protocols::tls::SslDigest;
 use crate::protocols::{
     GetProxyDigest, GetSocketDigest, GetTimingDigest, GetTransportState, Peek, Shutdown,
-    SocketDigest, Ssl, TransportState, UniqueID, UniqueIDType, ALPN,
+    SocketDigest, Ssl, TransportState, TransportWait, UniqueID, UniqueIDType, ALPN,
 };
 use crate::tls::TlsStream as S2NTlsStream;
 use crate::utils::tls::get_organization_serial_bytes;
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use log::debug;
 use pingora_s2n::hash_certificate;
 use std::fmt::Debug;
@@ -330,6 +331,10 @@ where
 {
     fn get_transport_state(&self) -> Option<TransportState> {
         self.stream.get_ref().get_transport_state()
+    }
+
+    fn wait_transport_state(&self, wait: TransportWait) -> BoxFuture<'_, Option<TransportState>> {
+        self.stream.get_ref().wait_transport_state(wait)
     }
 }
 

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -25,9 +25,74 @@ use crate::protocols::{l4::socket::SocketAddr, Digest, UniqueIDType};
 
 use super::{BodyWrite, CustomMessageWrite};
 
+/// Runs one upstream attempt together with a custom transport's own work, on
+/// the task that runs the attempt.
+///
+/// Some transports have work that must keep running while the proxy is not
+/// inside any `Session` method, such as reading a control stream or flushing
+/// queued frames. The proxy polls a session only from inside its methods, so
+/// without a driver such a transport has to spawn a task per session for that
+/// work. A `RequestDriver` lets it poll that work on the attempt's task instead.
+///
+/// The proxy calls [`run`](Self::run) with a future that performs the whole
+/// attempt: upstream hooks, request and response I/O, and connector release.
+/// An implementation polls `request` and its transport work together, and:
+///
+/// - keeps polling transport work whenever `request` is pending, including
+///   while it waits on hooks, downstream backpressure or connector release.
+///   `request` may be waiting on that work, so pausing it can deadlock;
+/// - keeps polling `request` to completion if the transport fails, so the
+///   proxy can still handle the error and release the connection;
+/// - bounds any transport cleanup that continues after `request` completes;
+/// - cancels transport work when the returned future is dropped, without
+///   spawning a task to finish it;
+/// - resumes the unwind at once if `request` panics, after optionally moving
+///   unfinished transport cleanup to another task.
+///
+/// Transport work stops whenever the attempt's task blocks its thread.
+pub trait RequestDriver: Send {
+    /// Runs `request` to completion while driving this transport, following
+    /// the rules above, and returns `request`'s output. The returned future
+    /// may resolve after `request` does, while bounded transport cleanup
+    /// finishes.
+    fn run<F>(self, request: F) -> impl Future<Output = F::Output> + Send
+    where
+        F: Future + Send,
+        F::Output: Send;
+}
+
+impl RequestDriver for () {
+    fn run<F>(self, request: F) -> impl Future<Output = F::Output> + Send
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        request
+    }
+}
+
 #[doc(hidden)]
 #[async_trait]
 pub trait Session: Send + Sync + Unpin + 'static {
+    /// Hands the transport's own work to the task running this upstream
+    /// attempt, as a [`RequestDriver`].
+    ///
+    /// The proxy calls this once per attempt, after connecting and before the
+    /// attempt's upstream hooks (such as `connected_to_upstream`) and I/O, and
+    /// runs the rest of the attempt, including connector release, inside the
+    /// returned driver. Other callers, such as the HTTP health check, use the
+    /// session without ever calling this, so a session must also make progress
+    /// when its driver is never taken, for example by starting a task for that
+    /// work on first use.
+    ///
+    /// The default returns `()`, which runs the attempt unchanged, for sessions
+    /// that drive their transport some other way.
+    fn take_request_driver(&mut self) -> impl RequestDriver + 'static
+    where
+        Self: Sized,
+    {
+    }
+
     async fn write_request_header(&mut self, req: Box<RequestHeader>, end: bool) -> Result<()>;
 
     async fn write_request_body(&mut self, data: Bytes, end: bool) -> Result<()>;

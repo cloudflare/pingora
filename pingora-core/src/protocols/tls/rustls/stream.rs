@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use futures::future::BoxFuture;
 use std::io::Result as IoResult;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -25,7 +26,7 @@ use crate::protocols::tls::TlsRef;
 use crate::protocols::{tls::SslDigest, Peek, TimingDigest, UniqueIDType};
 use crate::protocols::{
     GetProxyDigest, GetSocketDigest, GetTimingDigest, GetTransportState, SocketDigest, Ssl,
-    TransportState, UniqueID, ALPN,
+    TransportState, TransportWait, UniqueID, ALPN,
 };
 use crate::utils::tls::get_organization_serial_bytes;
 use pingora_error::ErrorType::{AcceptError, ConnectError, InternalError, TLSHandshakeFailure};
@@ -434,5 +435,12 @@ impl<S> Peek for TlsStream<S> {}
 impl<S: GetTransportState> GetTransportState for TlsStream<S> {
     fn get_transport_state(&self) -> Option<TransportState> {
         self.tls.stream.as_ref()?.get_ref().0.get_transport_state()
+    }
+
+    fn wait_transport_state(&self, wait: TransportWait) -> BoxFuture<'_, Option<TransportState>> {
+        match self.tls.stream.as_ref() {
+            Some(stream) => stream.get_ref().0.wait_transport_state(wait),
+            None => Box::pin(std::future::ready(None)),
+        }
     }
 }
