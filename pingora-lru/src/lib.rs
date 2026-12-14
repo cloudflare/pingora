@@ -160,8 +160,9 @@ impl<T, const N: usize> Lru<T, N> {
         let weight = weight.max(1);
 
         let old_weight = unit.admit(key, data, weight);
-        apply_weight_change(&self.weight, old_weight, weight);
-        if old_weight == 0 {
+        // A restored entry can have zero weight and still count toward the length.
+        apply_weight_change(&self.weight, old_weight.unwrap_or(0), weight);
+        if old_weight.is_none() {
             self.incr_count(shard);
         }
         shard
@@ -299,8 +300,8 @@ impl<T, const N: usize> Lru<T, N> {
     /// callback (the tail by default), and
     /// weights are floored to one. Callbacks must not re-enter this LRU.
     /// Returns `None` without calling the callback when the keys are identical.
-    /// Weight increases are published before decreases, so a transfer cannot
-    /// transiently understate the global weight. Global counters remain
+    /// Net increases are published before mutation and net decreases after,
+    /// so a transfer cannot transiently understate the global weight. Counters remain
     /// best-effort observations, not a cross-shard snapshot.
     pub fn mutate_pair<R>(
         &self,
@@ -342,14 +343,22 @@ impl<T, const N: usize> Lru<T, N> {
         }
         let new_left = left.as_ref().map_or(0, |(_, weight)| *weight);
         let new_right = right.as_ref().map_or(0, |(_, weight)| *weight);
-        self.weight
-            .fetch_add(new_left.saturating_sub(old_left), Ordering::Relaxed);
-        self.weight
-            .fetch_add(new_right.saturating_sub(old_right), Ordering::Relaxed);
-        for (key, shard, value, existed) in [
+        // Count transferred weight only once, even when the total is usize::MAX.
+        let old_total = old_left + old_right;
+        let new_total = new_left + new_right;
+        if new_total > old_total {
+            self.weight
+                .fetch_add(new_total - old_total, Ordering::Relaxed);
+        }
+        let mut changes = [
             (first, a, left, existed_left),
             (second, b, right, existed_right),
-        ] {
+        ];
+        // Free space before growing the other entry in the same shard.
+        if a == b && new_left > old_left && new_right < old_right {
+            changes.swap(0, 1);
+        }
+        for (key, shard, value, existed) in changes {
             let unit = match high_unit.as_deref_mut() {
                 Some(unit) if shard != low => unit,
                 _ => &mut *low_unit,
@@ -371,10 +380,10 @@ impl<T, const N: usize> Lru<T, N> {
                 None => {}
             }
         }
-        self.weight
-            .fetch_sub(old_left.saturating_sub(new_left), Ordering::Relaxed);
-        self.weight
-            .fetch_sub(old_right.saturating_sub(new_right), Ordering::Relaxed);
+        if new_total < old_total {
+            self.weight
+                .fetch_sub(old_total - new_total, Ordering::Relaxed);
+        }
         Some(result)
     }
 
@@ -864,12 +873,12 @@ impl<T> LruUnit<T> {
     }
 
     /// Admit into LRU, return old weight if there was any.
-    pub fn admit(&mut self, key: u64, data: T, weight: usize) -> usize {
+    pub fn admit(&mut self, key: u64, data: T, weight: usize) -> Option<usize> {
         if let Some(node) = self.lookup_table.get_mut(&key) {
             let old_weight = Self::adjust_weight(node, &mut self.used_weight, weight);
             node.data = data;
             self.order.promote(node.list_index);
-            return old_weight;
+            return Some(old_weight);
         }
         let list_index = self.order.push_head(key);
         self.used_weight += weight;
@@ -879,7 +888,7 @@ impl<T> LruUnit<T> {
             weight,
         });
         self.lookup_table.insert(key, node);
-        0
+        None
     }
 
     /// Increase the weight of a key, admitting it if needed.
@@ -1161,6 +1170,30 @@ mod test_lru {
                 .mutate_pair(4, 4, |_, _, _| panic!("same key callback"))
                 .is_none());
         }
+    }
+
+    #[test]
+    fn pair_transfer_at_max_weight() {
+        for source in [2, 3] {
+            let lru = Lru::<u64, 2>::with_capacity(usize::MAX, 2);
+            lru.admit(0, 0, 1);
+            lru.admit(source, source, usize::MAX - 1);
+            lru.mutate_pair(0, source, |destination, source, _| {
+                destination.as_mut().unwrap().1 += 1;
+                source.as_mut().unwrap().1 -= 1;
+            });
+            assert_eq!(lru.peek_weight(0), Some(2));
+            assert_eq!(lru.peek_weight(source), Some(usize::MAX - 2));
+            assert_accounting(&lru, usize::MAX, 2);
+        }
+    }
+
+    #[test]
+    fn readmit_zero_weight_entry_preserves_count() {
+        let lru = Lru::<u64, 1>::with_capacity(10, 1);
+        assert!(lru.insert_tail(1, 1, 0));
+        lru.admit(1, 2, 3);
+        assert_accounting(&lru, 3, 1);
     }
 
     #[test]
