@@ -8,6 +8,8 @@ use rand::distributions::WeightedIndex;
 use rand::prelude::*;
 use std::sync::{Arc, Barrier};
 use std::thread;
+use tokio::runtime::Runtime;
+use tokio::sync::watch;
 
 const SHARDS: usize = 32;
 const ITEMS: usize = 100_000;
@@ -21,14 +23,15 @@ fn make_dist(n: usize, hot_count: usize, hot_weight: usize) -> WeightedIndex<usi
     WeightedIndex::new(&weights).unwrap()
 }
 
-fn make_lru(items: usize) -> (AsyncLru<u64, SHARDS>, tokio::runtime::Runtime) {
+fn make_lru(items: usize) -> (AsyncLru<u64, SHARDS>, Runtime, watch::Sender<bool>) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
+    // Dropping the sender stops the actors, even if the runtime is still alive.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let lru = {
         let _guard = rt.enter();
-        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let cb = Arc::new(|_key: u64, _weight| async {});
         let lru =
             AsyncLru::<u64, SHARDS>::builder(items * 100, cb, shutdown_rx, rt.handle().clone())
@@ -37,11 +40,26 @@ fn make_lru(items: usize) -> (AsyncLru<u64, SHARDS>, tokio::runtime::Runtime) {
         for i in 0..items {
             lru.admit(i as u64, 1);
         }
-        // Let the actors process all the admits.
-        std::thread::sleep(std::time::Duration::from_millis(100));
         lru
     };
-    (lru, rt)
+    // Each query is queued behind the admits for its shard.
+    let weight: usize = (0..SHARDS)
+        .map(|shard| {
+            rt.block_on(lru.shard_weight(shard))
+                .expect("shard stopped during setup")
+        })
+        .sum();
+    assert_eq!(weight, items);
+    (lru, rt, shutdown_tx)
+}
+
+// Criterion reports one operation per iteration. Split the full range so the
+// sustained workload also keeps its ten-operation cycle across worker boundaries.
+fn worker_range(iters: u64, threads: usize, worker: usize) -> std::ops::Range<u64> {
+    let threads = threads as u64;
+    let worker = worker as u64;
+    let start = |i: u64| i * (iters / threads) + i.min(iters % threads);
+    start(worker)..start(worker + 1)
 }
 
 // ---------- peek (read-only, lock-free) ----------
@@ -54,21 +72,21 @@ fn bench_peek(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
 
         group.bench_with_input(BenchmarkId::new("Lru", threads), &threads, |b, &threads| {
-            let (lru, _rt) = make_lru(ITEMS);
+            let (lru, _rt, _shutdown) = make_lru(ITEMS);
             let lru = Arc::new(lru);
             b.iter_custom(|iters| {
                 let barrier = Arc::new(Barrier::new(threads));
                 let handles: Vec<_> = (0..threads)
-                    .map(|_| {
+                    .map(|worker| {
                         let lru = Arc::clone(&lru);
                         let dist = Arc::clone(&dist);
                         let barrier = Arc::clone(&barrier);
-                        let per_thread = (iters as usize / threads).max(1000);
+                        let range = worker_range(iters, threads, worker);
                         thread::spawn(move || {
                             let mut rng = thread_rng();
                             barrier.wait();
                             let start = std::time::Instant::now();
-                            for _ in 0..per_thread {
+                            for _ in range {
                                 let key = dist.sample(&mut rng) as u64;
                                 std::hint::black_box(lru.peek(&key));
                             }
@@ -97,21 +115,21 @@ fn bench_promote(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
 
         group.bench_with_input(BenchmarkId::new("Lru", threads), &threads, |b, &threads| {
-            let (lru, _rt) = make_lru(ITEMS);
+            let (lru, _rt, _shutdown) = make_lru(ITEMS);
             let lru = Arc::new(lru);
             b.iter_custom(|iters| {
                 let barrier = Arc::new(Barrier::new(threads));
                 let handles: Vec<_> = (0..threads)
-                    .map(|_| {
+                    .map(|worker| {
                         let lru = Arc::clone(&lru);
                         let dist = Arc::clone(&dist);
                         let barrier = Arc::clone(&barrier);
-                        let per_thread = (iters as usize / threads).max(1000);
+                        let range = worker_range(iters, threads, worker);
                         thread::spawn(move || {
                             let mut rng = thread_rng();
                             barrier.wait();
                             let start = std::time::Instant::now();
-                            for _ in 0..per_thread {
+                            for _ in range {
                                 let key = dist.sample(&mut rng) as u64;
                                 lru.promote(&key);
                             }
@@ -140,21 +158,21 @@ fn bench_mixed(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
 
         group.bench_with_input(BenchmarkId::new("Lru", threads), &threads, |b, &threads| {
-            let (lru, _rt) = make_lru(ITEMS);
+            let (lru, _rt, _shutdown) = make_lru(ITEMS);
             let lru = Arc::new(lru);
             b.iter_custom(|iters| {
                 let barrier = Arc::new(Barrier::new(threads));
                 let handles: Vec<_> = (0..threads)
-                    .map(|_| {
+                    .map(|worker| {
                         let lru = Arc::clone(&lru);
                         let dist = Arc::clone(&dist);
                         let barrier = Arc::clone(&barrier);
-                        let per_thread = (iters as usize / threads).max(1000);
+                        let range = worker_range(iters, threads, worker);
                         thread::spawn(move || {
                             let mut rng = thread_rng();
                             barrier.wait();
                             let start = std::time::Instant::now();
-                            for _ in 0..per_thread {
+                            for _ in range {
                                 let key = dist.sample(&mut rng) as u64;
                                 if rng.gen_ratio(1, 10) {
                                     lru.promote(&key);
@@ -187,21 +205,21 @@ fn bench_throughput(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
 
         group.bench_with_input(BenchmarkId::new("Lru", threads), &threads, |b, &threads| {
-            let (lru, _rt) = make_lru(ITEMS);
+            let (lru, _rt, _shutdown) = make_lru(ITEMS);
             let lru = Arc::new(lru);
             b.iter_custom(|iters| {
                 let barrier = Arc::new(Barrier::new(threads));
                 let handles: Vec<_> = (0..threads)
-                    .map(|_| {
+                    .map(|worker| {
                         let lru = Arc::clone(&lru);
                         let dist = Arc::clone(&dist);
                         let barrier = Arc::clone(&barrier);
-                        let per_thread = (iters as usize / threads).max(1000);
+                        let range = worker_range(iters, threads, worker);
                         thread::spawn(move || {
                             let mut rng = thread_rng();
                             barrier.wait();
                             let start = std::time::Instant::now();
-                            for i in 0..per_thread {
+                            for i in range {
                                 let key = dist.sample(&mut rng) as u64;
                                 match i % 10 {
                                     0 => {
