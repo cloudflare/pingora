@@ -56,12 +56,18 @@ impl From<u128> for Time {
 
 impl From<Duration> for Time {
     fn from(d: Duration) -> Self {
-        // Truncating to milliseconds can put a deadline just past a tick on that earlier tick.
-        Self::from(d.as_nanos().div_ceil(1_000_000))
+        Self::deadline(Duration::ZERO, d)
     }
 }
 
 impl Time {
+    fn deadline(elapsed: Duration, delay: Duration) -> Self {
+        // Even Duration::MAX fits when added in u128 nanoseconds instead of to an Instant.
+        // Round the sum up so a deadline just past a tick cannot fire on that tick.
+        let nanos = elapsed.as_nanos() + delay.as_nanos();
+        Self::from(nanos.div_ceil(1_000_000))
+    }
+
     pub fn not_after(&self, ts: u128) -> bool {
         self.0 <= ts
     }
@@ -218,10 +224,10 @@ impl TimerManager {
             timer.fire();
             return timer.subscribe();
         }
-        let now: Time = (Instant::now() + duration - self.zero).into();
+        let deadline = Time::deadline(self.zero.elapsed(), duration);
         {
             let timers = self.timers.get_or(|| RwLock::new(BTreeMap::new())).read();
-            if let Some(t) = timers.get(&now) {
+            if let Some(t) = timers.get(&deadline) {
                 return t.subscribe();
             }
         } // drop read lock
@@ -233,7 +239,7 @@ impl TimerManager {
         // is no possible race that can happen. The only other thread is the clock thread who
         // only removes timer from the tree
         let stub = timer.subscribe();
-        timers.insert(now, timer);
+        timers.insert(deadline, timer);
         stub
     }
 
@@ -276,12 +282,29 @@ mod tests {
     fn deadlines_round_to_the_first_tick_at_or_after_expiry() {
         let tick = RESOLUTION_DURATION;
         let ns = Duration::from_nanos(1);
-        for deadline in [ns, tick - ns, tick, tick + ns, Duration::MAX] {
-            let rounded_ns = Time::from(deadline).0 * 1_000_000;
-            let requested_ns = deadline.as_nanos();
-            assert_eq!(rounded_ns % tick.as_nanos(), 0);
-            assert!((requested_ns..requested_ns + tick.as_nanos()).contains(&rounded_ns));
+        for elapsed in [Duration::ZERO, ns, tick - ns, Duration::MAX] {
+            for delay in [ns, tick - ns, tick, tick + ns, Duration::MAX] {
+                let rounded_ns = Time::deadline(elapsed, delay).0 * 1_000_000;
+                let requested_ns = elapsed.as_nanos() + delay.as_nanos();
+                assert_eq!(rounded_ns % tick.as_nanos(), 0);
+                assert!((requested_ns..requested_ns + tick.as_nanos()).contains(&rounded_ns));
+            }
         }
+    }
+
+    #[test]
+    fn register_max_duration_preserves_elapsed_time() {
+        let tm = TimerManager {
+            zero: Instant::now() - Duration::from_secs(1),
+            ..TimerManager::new()
+        };
+        let earliest = tm.zero.elapsed().as_nanos() + Duration::MAX.as_nanos();
+        let _timer = tm.register_timer(Duration::MAX);
+        let latest = tm.zero.elapsed().as_nanos() + Duration::MAX.as_nanos();
+
+        let timers = tm.timers.get().unwrap().read();
+        let deadline = timers.keys().next().unwrap().0 * 1_000_000;
+        assert!((earliest..latest + RESOLUTION_DURATION.as_nanos()).contains(&deadline));
     }
 
     #[test]
