@@ -1098,8 +1098,12 @@ where
 mod tests {
     use super::*;
 
-    fn wait() {
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    // Each query follows the mutations already enqueued on that shard.
+    // Eviction callbacks run separately and need their own notification.
+    async fn wait_for_shards<const N: usize>(lru: &AsyncLru<String, N>) {
+        for shard in 0..N {
+            lru.shard_weight(shard).await.expect("shard stopped");
+        }
     }
 
     fn key(n: u32) -> String {
@@ -1132,7 +1136,7 @@ mod tests {
         lru.admit(key(1), 10);
         lru.admit(key(2), 20);
         lru.admit(key(3), 30);
-        wait();
+        wait_for_shards(&lru).await;
 
         assert!(lru.peek(&key(1)));
         assert!(lru.peek(&key(2)));
@@ -1149,11 +1153,11 @@ mod tests {
         let (lru, _shutdown) = make_lru::<4>(1000, 64);
 
         lru.admit(key(1), 10);
-        wait();
+        wait_for_shards(&lru).await;
         assert_eq!(lru.peek_weight(&key(1)), Some(10));
 
         lru.admit(key(1), 25);
-        wait();
+        wait_for_shards(&lru).await;
         assert_eq!(lru.peek_weight(&key(1)), Some(25));
     }
 
@@ -1163,11 +1167,13 @@ mod tests {
 
         lru.admit(key(1), 10);
         lru.admit(key(2), 20);
-        wait();
+        wait_for_shards(&lru).await;
+        assert!(lru.peek(&key(1)));
+        assert!(lru.peek(&key(2)));
 
         lru.remove(&key(1));
         lru.remove_by_hash(hash_key(&key(2)));
-        wait();
+        wait_for_shards(&lru).await;
         assert!(!lru.peek(&key(1)));
         assert!(!lru.peek(&key(2)));
     }
@@ -1176,7 +1182,7 @@ mod tests {
     async fn promote_is_best_effort() {
         let (lru, _shutdown) = make_lru::<4>(1000, 64);
         lru.admit(key(1), 10);
-        wait();
+        wait_for_shards(&lru).await;
 
         assert!(lru.promote(&key(1)));
         assert!(!lru.promote(&key(999)));
@@ -1186,7 +1192,7 @@ mod tests {
     async fn zero_weight_becomes_one() {
         let (lru, _shutdown) = make_lru::<4>(1000, 64);
         lru.admit(key(1), 0);
-        wait();
+        wait_for_shards(&lru).await;
         assert_eq!(lru.peek_weight(&key(1)), Some(1));
     }
 
@@ -1196,7 +1202,7 @@ mod tests {
 
         lru.insert_tail(key(1), 100);
         lru.insert_tail(key(2), 200);
-        wait();
+        wait_for_shards(&lru).await;
 
         assert_eq!(lru.peek_weight(&key(1)), Some(100));
         assert_eq!(lru.peek_weight(&key(2)), Some(200));
@@ -1206,19 +1212,19 @@ mod tests {
     async fn increment_weight_works() {
         let (lru, _shutdown) = make_lru::<4>(1000, 64);
         lru.admit(key(1), 10);
-        wait();
+        wait_for_shards(&lru).await;
 
         lru.increment_weight(&key(1), 5, None);
-        wait();
+        wait_for_shards(&lru).await;
         assert_eq!(lru.peek_weight(&key(1)), Some(15));
 
         lru.increment_weight(&key(1), 100, Some(20));
-        wait();
+        wait_for_shards(&lru).await;
         assert_eq!(lru.peek_weight(&key(1)), Some(20));
 
         // A cap below the current weight must not shrink the item.
         lru.increment_weight(&key(1), 1, Some(10));
-        wait();
+        wait_for_shards(&lru).await;
         assert_eq!(lru.peek_weight(&key(1)), Some(20));
     }
 
@@ -1227,7 +1233,7 @@ mod tests {
         let (lru, _shutdown) = make_lru::<4>(1000, 64);
         lru.increment_weight(&key(99), 5, None);
         let shard = get_shard(&key(99), 4);
-        lru.shard_weight(shard).await;
+        assert_eq!(lru.shard_weight(shard).await, Some(5));
         assert_eq!(lru.peek_weight(&key(99)), Some(5));
         assert_eq!(lru.len(), 1);
     }
@@ -1239,7 +1245,6 @@ mod tests {
         lru.admit(key(1), 1);
         lru.admit(key(2), 1);
         lru.admit(key(3), 1);
-        wait();
 
         let tail = lru.peek_lru(0).await;
         assert_eq!(tail, Some((key(1), 1)));
@@ -1252,7 +1257,6 @@ mod tests {
         lru.admit(key(1), 5);
         lru.admit(key(2), 10);
         lru.admit(key(3), 15);
-        wait();
 
         let items = lru.snapshot_shard(0).await.unwrap();
         assert_eq!(items.len(), 3);
@@ -1267,10 +1271,9 @@ mod tests {
 
         lru.admit(key(1), 10);
         lru.admit(key(2), 20);
-        wait();
 
-        assert_eq!(lru.shard_len(0), 2);
         assert_eq!(lru.shard_weight(0).await, Some(30));
+        assert_eq!(lru.shard_len(0), 2);
         assert_eq!(lru.shards(), 1);
     }
 
@@ -1281,42 +1284,36 @@ mod tests {
         lru.admit(key(1), 10);
         lru.admit(key(2), 20);
         lru.admit(key(3), 30);
-        wait();
+        wait_for_shards(&lru).await;
 
         assert_eq!(lru.weight(), 60);
         assert_eq!(lru.len(), 3);
 
         // Re-admit with different weight
         lru.admit(key(1), 5);
-        wait();
+        wait_for_shards(&lru).await;
         assert_eq!(lru.weight(), 55);
         assert_eq!(lru.len(), 3);
 
         // Remove (fire-and-forget, wait for actor)
         lru.remove(&key(2));
-        wait();
+        wait_for_shards(&lru).await;
         assert_eq!(lru.weight(), 35);
         assert_eq!(lru.len(), 2);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn eviction_is_triggered_when_over_limit() {
-        use std::sync::atomic::AtomicUsize;
-
-        let evicted_count = Arc::new(AtomicUsize::new(0));
-        let evicted_clone = evicted_count.clone();
-
-        let cb = move |_key: String, _weight| {
-            let evicted_clone = Arc::clone(&evicted_clone);
+    async fn assert_evictions(limit: usize, expected_keys: &[u32]) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cb = move |key: String, weight| {
+            let tx = tx.clone();
             async move {
-                evicted_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.send((key, weight));
             }
         };
-
-        // Weight limit of 20, 1 shard for determinism.
+        // A single shard and callback worker preserve LRU eviction order.
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let lru = AsyncLru::<String, 1>::builder(
-            20,
+            limit,
             Arc::new(cb),
             shutdown_rx,
             tokio::runtime::Handle::current(),
@@ -1324,57 +1321,28 @@ mod tests {
         .capacity(64)
         .build();
 
-        // Admit 30 weight — should trigger eviction of at least 10 weight.
-        lru.admit(key(1), 10);
-        lru.admit(key(2), 10);
-        lru.admit(key(3), 10);
-        wait();
+        for i in 1..=3 {
+            lru.admit(key(i), 10);
+        }
+        wait_for_shards(&lru).await;
 
-        assert!(
-            evicted_count.load(Ordering::SeqCst) >= 1,
-            "at least one item should have been evicted"
-        );
-        assert!(
-            lru.weight() <= 20,
-            "weight {} should be at or below limit 20",
-            lru.weight()
-        );
+        for &i in expected_keys {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("missing eviction callback");
+            assert_eq!(item, Some((key(i), 10)));
+        }
+        assert!(lru.weight() <= limit);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eviction_is_triggered_when_over_limit() {
+        assert_evictions(20, &[1]).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn eviction_callback_receives_evicted_items() {
-        let evicted_items = Arc::new(std::sync::Mutex::new(vec![]));
-        let evicted_clone = evicted_items.clone();
-
-        let cb = move |key: String, weight| {
-            let evicted_clone = Arc::clone(&evicted_clone);
-            async move {
-                evicted_clone.lock().unwrap().push((key, weight));
-            }
-        };
-
-        // Limit 15, admit 30 → must evict ~15 weight.
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let lru = AsyncLru::<String, 1>::builder(
-            15,
-            Arc::new(cb),
-            shutdown_rx,
-            tokio::runtime::Handle::current(),
-        )
-        .capacity(64)
-        .build();
-
-        lru.admit(key(1), 10);
-        lru.admit(key(2), 10);
-        lru.admit(key(3), 10);
-        wait();
-
-        let items = evicted_items.lock().unwrap();
-        let evicted_weight: usize = items.iter().map(|(_, w)| *w).sum();
-        assert!(
-            evicted_weight >= 10,
-            "expected at least 10 weight evicted, got {evicted_weight}"
-        );
+        assert_evictions(15, &[1, 2]).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1384,7 +1352,6 @@ mod tests {
         lru.admit(key(1), 5);
         lru.admit(key(2), 10);
         lru.admit(key(3), 15);
-        wait();
 
         let collected = Arc::new(std::sync::Mutex::new(vec![]));
         let collected_clone = collected.clone();
@@ -1412,7 +1379,6 @@ mod tests {
     async fn save_handles_write_errors() {
         let (lru, _shutdown) = make_lru::<4>(1000, 64);
         lru.admit(key(1), 5);
-        wait();
 
         let success = lru
             .save(|shard_data| {
