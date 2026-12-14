@@ -371,7 +371,8 @@ where
     K: Send + Sync + Hash + Eq + Default + Clone + 'static,
     C: AsyncEvictionCallback<K>,
 {
-    /// Set the estimated per-shard capacity for preallocation.
+    /// Set the estimated entries per shard. The shared lookup map reserves
+    /// space for the combined estimate across all shards.
     pub fn capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
         self
@@ -408,7 +409,11 @@ where
     }
 
     fn build_inner(self) -> (AsyncLru<K, N>, async_channel::Receiver<(K, usize)>) {
-        let map = Arc::new(flurry::HashMap::new());
+        // Flurry allocates even for with_capacity(0). Keep the default lazy.
+        let map = Arc::new(match self.capacity.checked_mul(N) {
+            Some(0) | None => flurry::HashMap::new(),
+            Some(total) => flurry::HashMap::with_capacity(total),
+        });
         let counters = Arc::new(SharedCounters::new());
         let (eviction_trigger, eviction_rx) = watch::channel(Instant::now());
 
