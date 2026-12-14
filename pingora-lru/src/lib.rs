@@ -33,6 +33,17 @@ use parking_lot::RwLock;
 use rand::Rng;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+// Publish a replacement in one atomic operation so readers never count both
+// weights. The counter publishes no other data, so relaxed ordering suffices.
+#[inline]
+fn apply_weight_change(total: &AtomicUsize, old_weight: usize, new_weight: usize) {
+    if new_weight > old_weight {
+        total.fetch_add(new_weight - old_weight, Ordering::Relaxed);
+    } else if new_weight < old_weight {
+        total.fetch_sub(old_weight - new_weight, Ordering::Relaxed);
+    }
+}
+
 /// Where [`Lru::mutate_pair`] inserts a key that did not previously exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Placement {
@@ -137,27 +148,6 @@ impl<T, const N: usize> Lru<T, N> {
         self.shard_lens[shard].fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Move the global weight from `old_weight` to `new_weight` with one atomic
-    /// read-modify-write.
-    ///
-    /// The change may go in either direction. Applying the net delta as a single
-    /// `fetch_add` or `fetch_sub` means a concurrent reader of [`Self::weight`] sees
-    /// this update either not at all or in full; two separate updates would expose
-    /// an intermediate total that no entry state ever had.
-    ///
-    /// `Relaxed` is enough: [`Self::weight`] is a best-effort shadow that publishes
-    /// no other data, so the update needs atomicity, not ordering.
-    #[inline]
-    fn apply_weight_change(&self, old_weight: usize, new_weight: usize) {
-        if new_weight >= old_weight {
-            self.weight
-                .fetch_add(new_weight - old_weight, Ordering::Relaxed);
-        } else {
-            self.weight
-                .fetch_sub(old_weight - new_weight, Ordering::Relaxed);
-        }
-    }
-
     /// Admit the key value to the [Lru]
     ///
     /// Return the shard index which the asset is added to
@@ -170,14 +160,9 @@ impl<T, const N: usize> Lru<T, N> {
         let weight = weight.max(1);
 
         let old_weight = unit.admit(key, data, weight);
-        if old_weight != weight {
-            if old_weight > 0 {
-                self.apply_weight_change(old_weight, weight);
-            } else {
-                // Assume old_weight == 0 means a new item is admitted
-                self.weight.fetch_add(weight, Ordering::Relaxed);
-                self.incr_count(shard);
-            }
+        apply_weight_change(&self.weight, old_weight, weight);
+        if old_weight == 0 {
+            self.incr_count(shard);
         }
         shard
     }
@@ -237,16 +222,9 @@ impl<T, const N: usize> Lru<T, N> {
         let shard = get_shard(key, N);
         let unit = &mut self.units[shard].write();
         let (old_weight, new_weight) = unit.update_or_admit(key, update, admit_data);
-        match old_weight {
-            Some(old_weight) => {
-                if old_weight != new_weight {
-                    self.apply_weight_change(old_weight, new_weight);
-                }
-            }
-            None => {
-                self.weight.fetch_add(new_weight, Ordering::Relaxed);
-                self.incr_count(shard);
-            }
+        apply_weight_change(&self.weight, old_weight.unwrap_or(0), new_weight);
+        if old_weight.is_none() {
+            self.incr_count(shard);
         }
         old_weight
     }
@@ -275,10 +253,7 @@ impl<T, const N: usize> Lru<T, N> {
         if promote {
             unit.order.promote(node.list_index);
         }
-        if old_weight != new_weight {
-            self.weight.fetch_add(new_weight, Ordering::Relaxed);
-            self.weight.fetch_sub(old_weight, Ordering::Relaxed);
-        }
+        apply_weight_change(&self.weight, old_weight, new_weight);
         Some(old_weight)
     }
 
@@ -305,17 +280,9 @@ impl<T, const N: usize> Lru<T, N> {
             }
         }
         let (old_weight, new_weight) = unit.update_or_admit(key, update, admit_data);
-        match old_weight {
-            Some(old_weight) => {
-                if old_weight != new_weight {
-                    self.weight.fetch_add(new_weight, Ordering::Relaxed);
-                    self.weight.fetch_sub(old_weight, Ordering::Relaxed);
-                }
-            }
-            None => {
-                self.weight.fetch_add(new_weight, Ordering::Relaxed);
-                self.incr_count(shard);
-            }
+        apply_weight_change(&self.weight, old_weight.unwrap_or(0), new_weight);
+        if old_weight.is_none() {
+            self.incr_count(shard);
         }
         match old_weight {
             Some(weight) => Upsert::Updated(weight),
@@ -423,9 +390,7 @@ impl<T, const N: usize> Lru<T, N> {
 
         let weight = weight.max(1);
         let old_weight = unit.set_weight(key, weight)?;
-        if old_weight != weight {
-            self.apply_weight_change(old_weight, weight);
-        }
+        apply_weight_change(&self.weight, old_weight, weight);
         Some(old_weight)
     }
 
@@ -447,9 +412,7 @@ impl<T, const N: usize> Lru<T, N> {
         if !unit.set_weight_if_unchanged(key, expected_weight, weight) {
             return false;
         }
-        if expected_weight != weight {
-            self.apply_weight_change(expected_weight, weight);
-        }
+        apply_weight_change(&self.weight, expected_weight, weight);
         true
     }
 
@@ -1119,8 +1082,7 @@ impl<T> LruUnit<T> {
     fn adjust_weight(node: &mut LruNode<T>, used_weight: &mut usize, weight: usize) -> usize {
         let old_weight = node.weight;
         if weight != old_weight {
-            *used_weight += weight;
-            *used_weight -= old_weight;
+            *used_weight = *used_weight - old_weight + weight;
             node.weight = weight;
         }
         old_weight
@@ -1993,9 +1955,19 @@ mod test_lru {
         }
     }
 
-    /// Every path that changes an existing entry's weight (`admit` replacing an
-    /// entry, `update_or_admit`, `set_weight` and `set_weight_if_unchanged`) must
-    /// apply the change to the global weight as one net-delta atomic update, so
+    #[test]
+    fn replacing_weight_near_usize_max() {
+        let lru = Lru::<(), 1>::with_capacity(usize::MAX, 2);
+        lru.admit(1, (), 1);
+        lru.admit(2, (), 1);
+        for weight in [usize::MAX - 1, 2] {
+            lru.update_if(1, |_| true, |_, _| weight, false);
+            assert_eq!(lru.weight(), weight + 1);
+            assert_eq!(lru.shard_weight(0), weight + 1);
+        }
+    }
+
+    /// Single-entry replacements must publish one net atomic change so
     /// that `weight()` never reports a total that no entry state ever had.
     ///
     /// The LRU holds a single entry whose weight toggles between `LO` and `HI`, so
@@ -2013,6 +1985,8 @@ mod test_lru {
             SetWeightIfUnchanged,
             UpdateOrAdmit,
             AdmitReplace,
+            UpdateIf,
+            UpsertIf,
         }
 
         struct StopOnDrop<'a>(&'a AtomicBool);
@@ -2033,6 +2007,8 @@ mod test_lru {
             Site::SetWeightIfUnchanged,
             Site::UpdateOrAdmit,
             Site::AdmitReplace,
+            Site::UpdateIf,
+            Site::UpsertIf,
         ] {
             let lru = Lru::<i32, 1>::with_capacity(usize::MAX / 2, 4);
             lru.admit(1, 0, LO);
@@ -2079,6 +2055,12 @@ mod test_lru {
                         }
                         Site::UpdateOrAdmit => {
                             lru.update_or_admit(1, |_, _| next, || unreachable!());
+                        }
+                        Site::UpdateIf => {
+                            lru.update_if(1, |_| true, |_, _| next, false);
+                        }
+                        Site::UpsertIf => {
+                            let _ = lru.upsert_if(1, |_| true, |_, _| next, || unreachable!());
                         }
                         Site::AdmitReplace => {
                             lru.admit(1, 0, next);
