@@ -58,7 +58,7 @@
 //! crate.
 
 use std::cmp::Ordering;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::net::SocketAddr;
 
 use crc32fast::Hasher;
@@ -322,22 +322,16 @@ impl Continuum {
         let mut ring = RingBuilder::new(version, total_weight);
         let mut addrs = Vec::with_capacity(buckets.len());
 
+        // Longest IPv6 address, NUL separator and decimal u16 port.
+        let mut hash_bytes = Cursor::new([0u8; 39 + 1 + 5]);
         for bucket in buckets {
             let mut hasher = Hasher::new();
 
-            // We only do the following for backwards compatibility with nginx/memcache:
-            // - Convert SocketAddr to string
-            // - The hash input is as follows "HOST EMPTY PORT PREVIOUS_HASH". Spaces are only added
-            //   for readability.
-            // TODO: remove this logic and hash the literal SocketAddr once we no longer
-            // need backwards compatibility
-
-            // with_capacity = max_len(ipv6)(39) + len(null)(1) + max_len(port)(5)
-            let mut hash_bytes = Vec::with_capacity(39 + 1 + 5);
-            write!(&mut hash_bytes, "{}", bucket.node.ip()).unwrap();
-            write!(&mut hash_bytes, "\0").unwrap();
-            write!(&mut hash_bytes, "{}", bucket.node.port()).unwrap();
-            hasher.update(hash_bytes.as_ref());
+            // nginx hashes HOST, NUL, PORT and the previous hash. Only use the
+            // written prefix since the previous bucket's address may be longer.
+            hash_bytes.set_position(0);
+            write!(hash_bytes, "{}\0{}", bucket.node.ip(), bucket.node.port()).unwrap();
+            hasher.update(&hash_bytes.get_ref()[..hash_bytes.position() as usize]);
 
             // A higher weight will add more points for this node.
             let num_points = bucket.weight * version.point_multiple();
@@ -596,6 +590,24 @@ mod tests {
         assert!(iter.next().is_none());
         assert!(iter.next().is_none());
         assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn mixed_address_lengths_preserve_first_ring_points() {
+        let addrs = [
+            "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535",
+            "192.0.2.1:1",
+            "[::1]:0",
+            "[::ffff:192.0.2.1]:443",
+        ]
+        .map(get_sockaddr);
+        let ring = Continuum::new(&addrs.map(|addr| Bucket::new(addr, 1)));
+
+        for addr in addrs {
+            // Each bucket's first point uses an all-zero previous hash.
+            let key = format!("{}\0{}\0\0\0\0", addr.ip(), addr.port());
+            assert_eq!(ring.node(key.as_bytes()), Some(addr));
+        }
     }
 
     #[test]
