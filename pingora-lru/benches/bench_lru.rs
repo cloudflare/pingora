@@ -22,7 +22,7 @@
 //! ## Results (Apple M3 Max, 2026-04-03)
 //!
 //! Benchmark tiers simulate production-level data sizes (items/shard
-//! ranging from ~100 to ~500K) with both uniform-hot and heavy-hitter
+//! ranging from 10 to ~500K) with both uniform-hot and heavy-hitter
 //! access patterns.
 //!
 //! ### 8-threaded — uniform hot set (10% of items are 100x hotter)
@@ -71,30 +71,24 @@ use std::time::Instant;
 const ITERATIONS: usize = 5_000_000;
 const THREADS: usize = 8;
 
-/// Build a weight distribution where the first `hot_count` items have
-/// `hot_weight`x the access probability.
-fn make_weights(n: usize, hot_count: usize, hot_weight: usize) -> Vec<usize> {
-    let mut weights = vec![1usize; n];
-    for w in weights.iter_mut().take(hot_count) {
-        *w = hot_weight;
-    }
-    weights
-}
-
 fn bench_config(label: &str, items: usize, shards: usize, hot_pct: usize, hot_weight: usize) {
     let hot_count = items * hot_pct / 100;
     bench_config_abs(label, items, shards, hot_count, hot_weight);
 }
 
 fn bench_config_abs(label: &str, items: usize, shards: usize, hot_count: usize, hot_weight: usize) {
+    let hot_mass = hot_count * hot_weight;
+    let hot_share = 100.0 * hot_mass as f64 / (hot_mass + items - hot_count) as f64;
     println!(
         "\n=== {label}: {items} items, {shards} shards ({} per shard), \
-         {hot_count} items are {hot_weight}x hotter ===",
+         {hot_count} items at {hot_weight}x weight ({hot_share:.2}% of draws expected) ===",
         items / shards
     );
 
-    let weights = make_weights(items, hot_count, hot_weight);
-    let dist = Arc::new(WeightedIndex::new(&weights).unwrap());
+    // WeightedIndex builds its own cumulative weights. Avoid retaining a
+    // second array of up to 16 million weights throughout the benchmark.
+    let weights = (0..items).map(|i| if i < hot_count { hot_weight } else { 1 });
+    let dist = Arc::new(WeightedIndex::new(weights).unwrap());
 
     match shards {
         10 => bench_shards::<10>(items, &dist),
@@ -114,13 +108,15 @@ fn make_lru<const N: usize>(items: usize) -> pingora_lru::Lru<(), N> {
 
 fn bench_shards<const N: usize>(items: usize, dist: &Arc<WeightedIndex<usize>>) {
     // Each variant gets a fresh LRU to avoid state contamination from
-    // prior runs warming hot items to the head.
+    // prior runs warming hot items to the head. Reset each worker's seed
+    // for every variant so it replays the same keys within this build.
+    // The order in which concurrent workers interleave can still vary.
 
     // --- Single-threaded ---
     println!("  Single-threaded:");
     {
         let lru = make_lru::<N>(items);
-        let mut rng = thread_rng();
+        let mut rng = StdRng::seed_from_u64(0);
         let before = Instant::now();
         for _ in 0..ITERATIONS {
             lru.promote(dist.sample(&mut rng) as u64);
@@ -134,7 +130,7 @@ fn bench_shards<const N: usize>(items: usize, dist: &Arc<WeightedIndex<usize>>) 
 
     for top_n in [0, 3, 10, 50, 100] {
         let lru = make_lru::<N>(items);
-        let mut rng = thread_rng();
+        let mut rng = StdRng::seed_from_u64(0);
         let before = Instant::now();
         for _ in 0..ITERATIONS {
             lru.promote_top_n(dist.sample(&mut rng) as u64, top_n);
@@ -153,12 +149,12 @@ fn bench_shards<const N: usize>(items: usize, dist: &Arc<WeightedIndex<usize>>) 
         let lru = Arc::new(make_lru::<N>(items));
         let barrier = Arc::new(Barrier::new(THREADS));
         let mut handlers = vec![];
-        for _ in 0..THREADS {
+        for worker in 0..THREADS {
             let lru = lru.clone();
             let dist = Arc::clone(dist);
             let barrier = barrier.clone();
             handlers.push(thread::spawn(move || {
-                let mut rng = thread_rng();
+                let mut rng = StdRng::seed_from_u64(worker as u64);
                 barrier.wait();
                 let before = Instant::now();
                 for _ in 0..ITERATIONS {
@@ -179,12 +175,12 @@ fn bench_shards<const N: usize>(items: usize, dist: &Arc<WeightedIndex<usize>>) 
         let lru = Arc::new(make_lru::<N>(items));
         let barrier = Arc::new(Barrier::new(THREADS));
         let mut handlers = vec![];
-        for _ in 0..THREADS {
+        for worker in 0..THREADS {
             let lru = lru.clone();
             let dist = Arc::clone(dist);
             let barrier = barrier.clone();
             handlers.push(thread::spawn(move || {
-                let mut rng = thread_rng();
+                let mut rng = StdRng::seed_from_u64(worker as u64);
                 barrier.wait();
                 let before = Instant::now();
                 for _ in 0..ITERATIONS {
@@ -219,9 +215,8 @@ fn main() {
     // Typical (~100K items/shard), 10% hot
     bench_config("Typical (100K/shard, 10% hot)", 3_200_000, 32, 10, 100);
 
-    // Typical (~100K items/shard), heavy-hitter: only 10 items dominate
-    // Simulates viral content / popular API endpoints where a handful of
-    // assets receive the vast majority of traffic.
+    // Each hot item has 10,000 times the weight of a single cold item.
+    // With 3.2 million items, the 10 hot items together get about 3% of draws.
     bench_config_abs(
         "Typical (100K/shard, 10 heavy hitters)",
         3_200_000,
@@ -230,7 +225,7 @@ fn main() {
         10_000,
     );
 
-    // Typical (~100K items/shard), moderate hot set: 100 items dominate
+    // The same per-item weight gives 100 hot items about 24% of draws.
     bench_config_abs(
         "Typical (100K/shard, 100 heavy hitters)",
         3_200_000,
@@ -240,7 +235,7 @@ fn main() {
     );
 
     // Large (~500K items/shard, ~1.5GB heap)
-    if std::env::var("BENCH_LARGE").is_ok() {
+    if std::env::var("BENCH_LARGE").as_deref() == Ok("1") {
         bench_config("Large (500K/shard, 10% hot)", 16_000_000, 32, 10, 100);
     } else {
         println!("\n=== Skipping large bench (set BENCH_LARGE=1 to enable) ===");
