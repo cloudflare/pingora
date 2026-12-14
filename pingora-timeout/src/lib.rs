@@ -33,8 +33,9 @@
 //! - **Pending once** includes a Tokio yield, timer initialization and cancellation when
 //!   the wrapped future completes.
 //!
-//! The remaining groups measure timer creation and drop separately. None of these
-//! workloads measures how promptly an expired timer wakes its task.
+//! The remaining groups report creation and drop times per task. All tasks finish
+//! creating their timers before any task starts dropping them. The measurements
+//! exclude synchronization and printing. None of these workloads measures expiry latency.
 
 pub mod fast_timeout;
 pub mod timer;
