@@ -108,13 +108,15 @@ fn make_lru<const N: usize>(items: usize) -> pingora_lru::Lru<(), N> {
 
 fn bench_shards<const N: usize>(items: usize, dist: &Arc<WeightedIndex<usize>>) {
     // Each variant gets a fresh LRU to avoid state contamination from
-    // prior runs warming hot items to the head.
+    // prior runs warming hot items to the head. Reset each worker's seed
+    // for every variant so it replays the same keys within this build.
+    // The order in which concurrent workers interleave can still vary.
 
     // --- Single-threaded ---
     println!("  Single-threaded:");
     {
         let lru = make_lru::<N>(items);
-        let mut rng = thread_rng();
+        let mut rng = StdRng::seed_from_u64(0);
         let before = Instant::now();
         for _ in 0..ITERATIONS {
             lru.promote(dist.sample(&mut rng) as u64);
@@ -128,7 +130,7 @@ fn bench_shards<const N: usize>(items: usize, dist: &Arc<WeightedIndex<usize>>) 
 
     for top_n in [0, 3, 10, 50, 100] {
         let lru = make_lru::<N>(items);
-        let mut rng = thread_rng();
+        let mut rng = StdRng::seed_from_u64(0);
         let before = Instant::now();
         for _ in 0..ITERATIONS {
             lru.promote_top_n(dist.sample(&mut rng) as u64, top_n);
@@ -147,12 +149,12 @@ fn bench_shards<const N: usize>(items: usize, dist: &Arc<WeightedIndex<usize>>) 
         let lru = Arc::new(make_lru::<N>(items));
         let barrier = Arc::new(Barrier::new(THREADS));
         let mut handlers = vec![];
-        for _ in 0..THREADS {
+        for worker in 0..THREADS {
             let lru = lru.clone();
             let dist = Arc::clone(dist);
             let barrier = barrier.clone();
             handlers.push(thread::spawn(move || {
-                let mut rng = thread_rng();
+                let mut rng = StdRng::seed_from_u64(worker as u64);
                 barrier.wait();
                 let before = Instant::now();
                 for _ in 0..ITERATIONS {
@@ -173,12 +175,12 @@ fn bench_shards<const N: usize>(items: usize, dist: &Arc<WeightedIndex<usize>>) 
         let lru = Arc::new(make_lru::<N>(items));
         let barrier = Arc::new(Barrier::new(THREADS));
         let mut handlers = vec![];
-        for _ in 0..THREADS {
+        for worker in 0..THREADS {
             let lru = lru.clone();
             let dist = Arc::clone(dist);
             let barrier = barrier.clone();
             handlers.push(thread::spawn(move || {
-                let mut rng = thread_rng();
+                let mut rng = StdRng::seed_from_u64(worker as u64);
                 barrier.wait();
                 let before = Instant::now();
                 for _ in 0..ITERATIONS {
