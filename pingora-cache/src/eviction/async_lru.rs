@@ -445,14 +445,55 @@ mod tests {
         assert_eq!(manager.total_size(), 0);
     }
 
-    #[tokio::test]
-    async fn shutdown_preserves_previous_snapshot_and_rejects_restore() {
+    fn snapshot_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "pingora-async-lru-shutdown-{}-{}",
+            "pingora-async-lru-{}-{}",
             std::process::id(),
             rand::random::<u32>()
         ));
         std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn load_returns_with_all_entries_visible() {
+        // Queue more than a single actor turn can process on the test runtime.
+        const ITEMS: usize = 16_384;
+        let entries: Vec<_> = (0..ITEMS)
+            .map(|i| {
+                let key = CacheKey::new(i.to_string(), "1").to_compact();
+                (CacheEntryKey::key_only(key), 2usize)
+            })
+            .collect();
+        let dir = snapshot_dir();
+        std::fs::write(
+            dir.join(format!("{FILE_NAME}.0")),
+            rmp_serde::to_vec(&entries).unwrap(),
+        )
+        .unwrap();
+        let (_shutdown, rx) = tokio::sync::watch::channel(false);
+        let manager = Manager::<1>::builder(
+            ITEMS * 2,
+            Arc::new(|_key: CacheEntryKey, _weight| async {}),
+            rx,
+            tokio::runtime::Handle::current(),
+        )
+        .build();
+
+        let result = manager.load(dir.to_str().unwrap()).await;
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
+        // No actor query or other await before the synchronous reads.
+        assert_eq!(manager.total_items(), ITEMS);
+        assert_eq!(manager.total_size(), ITEMS * 2);
+        for (key, weight) in entries {
+            assert_eq!(manager.peek_weight(&key), Some(weight));
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_previous_snapshot_and_rejects_restore() {
+        let dir = snapshot_dir();
         let path = dir.to_str().unwrap();
         let build = |rx| {
             Manager::<1>::builder(
@@ -489,12 +530,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn save_returns_error_when_all_shards_fail() {
-        let dir = std::env::temp_dir().join(format!(
-            "pingora-async-lru-total-save-failure-{}-{}",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = snapshot_dir();
         for shard in 0..2 {
             // Renaming a temporary file over a directory fails.
             std::fs::create_dir(dir.join(format!("{FILE_NAME}.{shard}"))).unwrap();
