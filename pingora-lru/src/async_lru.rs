@@ -16,12 +16,11 @@
 //!
 //! - **Eviction**: Configurable eviction workers watch a
 //!   [`tokio::sync::watch`] channel. When any shard actor observes that
-//!   the global weight exceeds the limit, it signals the watch. Each
+//!   the weight or item count exceeds its limit, it signals the watch. Each
 //!   eviction worker wakes up, picks a shard via P2C, and sends an
 //!   `Evict` message through the shard's normal channel. The shard
-//!   pops its LRU tail, updates counters, and invokes the eviction
-//!   callback. Each worker sends one `Evict` then yields before
-//!   re-checking the limit, pacing eviction without blocking.
+//!   rechecks the limits before popping its tail, updating counters, and
+//!   dispatching the eviction callback. Each worker yields between sends.
 //!
 //! - **Serialization**: Pipelined via the actor — no locks, no contention.
 
@@ -977,6 +976,10 @@ fn process_msg<K, const N: usize>(
             }
         }
         LruMsg::Evict => {
+            // Another queued eviction or removal may already have restored both limits.
+            if !ctx.counters.over_limit(ctx.weight_limit, ctx.len_watermark) {
+                return;
+            }
             if let Some((key, weight)) = state.evict() {
                 let key_hash = hash_key(&key);
                 let guard = ctx.map.guard();
@@ -1123,6 +1126,39 @@ mod tests {
         .capacity(capacity)
         .build();
         (lru, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn queued_evictions_stop_at_the_limit() {
+        for (weight_limit, watermark) in [(20, 3), (30, 2)] {
+            let (_shutdown, rx) = watch::channel(false);
+            let (lru, evicted) = AsyncLru::<String, 1>::builder(
+                weight_limit,
+                Arc::new(|_: String, _: usize| async {}),
+                rx,
+                tokio::runtime::Handle::current(),
+            )
+            .len_watermark(watermark)
+            .num_eviction_workers(0)
+            .num_callback_workers(0)
+            .build_with_eviction_receiver();
+
+            for i in 1..=3 {
+                lru.admit(key(i), 10);
+            }
+            // Model two workers observing the same excess before the shard runs.
+            for _ in 0..2 {
+                lru.shards[0].tx.send(LruMsg::Evict).unwrap();
+            }
+
+            assert_eq!(lru.shard_weight(0).await, Some(20));
+            assert_eq!(lru.len(), 2);
+            assert_eq!(lru.evicted_len(), 1);
+            assert_eq!(lru.evicted_weight(), 10);
+            assert_eq!(lru.peek_lru(0).await, Some((key(2), 10)));
+            assert_eq!(evicted.try_recv().unwrap(), (key(1), 10));
+            assert!(evicted.is_empty());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
