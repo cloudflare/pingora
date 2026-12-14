@@ -343,12 +343,11 @@ impl<T, const N: usize> Lru<T, N> {
         }
         let new_left = left.as_ref().map_or(0, |(_, weight)| *weight);
         let new_right = right.as_ref().map_or(0, |(_, weight)| *weight);
-        // Count transferred weight only once, even when the total is usize::MAX.
-        let old_total = old_left + old_right;
-        let new_total = new_left + new_right;
-        if new_total > old_total {
-            self.weight
-                .fetch_add(new_total - old_total, Ordering::Relaxed);
+        // Two shards can each fit in usize while their sum does not. Compute the
+        // net change before narrowing it to the wrapping atomic counter's width.
+        let delta = (new_left as i128 - old_left as i128) + (new_right as i128 - old_right as i128);
+        if delta > 0 {
+            self.weight.fetch_add(delta as usize, Ordering::Relaxed);
         }
         let mut changes = [
             (first, a, left, existed_left),
@@ -380,9 +379,8 @@ impl<T, const N: usize> Lru<T, N> {
                 None => {}
             }
         }
-        if new_total < old_total {
-            self.weight
-                .fetch_sub(old_total - new_total, Ordering::Relaxed);
+        if delta < 0 {
+            self.weight.fetch_sub((-delta) as usize, Ordering::Relaxed);
         }
         Some(result)
     }
@@ -1186,6 +1184,17 @@ mod test_lru {
             assert_eq!(lru.peek_weight(source), Some(usize::MAX - 2));
             assert_accounting(&lru, usize::MAX, 2);
         }
+    }
+
+    #[test]
+    fn pair_can_reduce_an_oversized_cross_shard_total() {
+        let lru = Lru::<u64, 2>::with_capacity(usize::MAX, 1);
+        lru.admit(0, 0, usize::MAX);
+        lru.admit(1, 1, 1);
+        lru.mutate_pair(0, 1, |left, _, _| *left = None);
+        assert_eq!(lru.peek_weight(0), None);
+        assert_eq!(lru.peek_weight(1), Some(1));
+        assert_accounting(&lru, 1, 1);
     }
 
     #[test]
