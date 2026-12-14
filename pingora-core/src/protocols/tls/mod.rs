@@ -47,11 +47,11 @@ pub type HandshakeCompleteHook = std::sync::Arc<
     dyn Fn(&TlsRef) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> + Send + Sync,
 >;
 
-/// Containing type for a user callback run while an upstream certificate chain is verified.
+/// Containing type for a user hook run once after an upstream certificate chain is verified.
 ///
-/// See [`PeerOptions::upstream_tls_verify_callback`](crate::upstreams::peer::PeerOptions::upstream_tls_verify_callback).
-#[cfg(feature = "openssl_derived")]
-pub type VerifyCallback =
+/// See [`PeerOptions::upstream_tls_cert_verify_hook`](crate::upstreams::peer::PeerOptions::upstream_tls_cert_verify_hook).
+#[cfg(feature = "boringssl")]
+pub type CertVerifyHook =
     std::sync::Arc<dyn Fn(bool, &mut crate::tls::x509::X509StoreContextRef) -> bool + Send + Sync>;
 
 /// The protocol for Application-Layer Protocol Negotiation

@@ -30,6 +30,7 @@ pub use l4::ext::TcpKeepalive;
 pub use tls::ALPN;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use std::fmt::Debug;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -91,6 +92,54 @@ pub trait GetTransportState {
     /// stream returns the state of the transport below it. A TLS `close_notify` without a
     /// transport close shows as open.
     fn get_transport_state(&self) -> Option<TransportState>;
+
+    /// Waits until the peer side of the transport shows the change that `wait` names, and
+    /// returns the state then. Like [`Self::get_transport_state`], it does not read, and `None`
+    /// means that the stream cannot tell.
+    ///
+    /// With [`TransportWait::Readable`] it returns [`TransportState::Open`] once data waits to be
+    /// read, [`TransportState::Closed`] or [`TransportState::Reset`]. With
+    /// [`TransportWait::Error`] it returns only [`TransportState::Reset`] or `None`.
+    ///
+    /// The default asks [`Self::get_transport_state`] once and waits forever unless that already
+    /// shows the change, or returns `None`. Streams that can wait for their transport should
+    /// override it.
+    fn wait_transport_state(&self, wait: TransportWait) -> BoxFuture<'_, Option<TransportState>> {
+        wait_for_state_change(self.get_transport_state(), wait)
+    }
+}
+
+/// The default wait of a stream that can only tell its state now: returns `state` at once if it
+/// shows the change that `wait` names, or is `None`, and otherwise waits forever.
+pub(crate) fn wait_for_state_change(
+    state: Option<TransportState>,
+    wait: TransportWait,
+) -> BoxFuture<'static, Option<TransportState>> {
+    let changed = match state {
+        None | Some(TransportState::Reset) => true,
+        Some(TransportState::Closed) => wait == TransportWait::Readable,
+        Some(TransportState::Open) => false,
+    };
+    Box::pin(async move {
+        if !changed {
+            std::future::pending::<()>().await;
+        }
+        state
+    })
+}
+
+/// The change that [`GetTransportState::wait_transport_state`] waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransportWait {
+    /// Data to read, a close or an error.
+    Readable,
+    /// An error only, such as a reset. Waiting for it does not end when data arrives or the peer
+    /// closes, so a caller that already saw either can wait for a reset without spinning.
+    ///
+    /// The peer's close is not reported here: an I/O driver such as tokio cannot wait for a
+    /// close alone while data waits to be read.
+    Error,
 }
 
 /// The state of the peer side of a transport. [`GetTransportState::get_transport_state`]
@@ -445,5 +494,28 @@ impl ConnSockReusable for InetSocketAddr {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+
+    /// The default wait answers at once only for a state that already shows the change, or for
+    /// a stream that cannot tell. An open state never changes, since nothing asks again.
+    #[test]
+    fn default_wait_answers_only_a_state_it_was_given() {
+        use TransportState::*;
+        use TransportWait::*;
+        let now = |state, wait| wait_for_state_change(state, wait).now_or_never();
+        assert_eq!(now(None, Readable), Some(None));
+        assert_eq!(now(None, Error), Some(None));
+        assert_eq!(now(Some(Reset), Readable), Some(Some(Reset)));
+        assert_eq!(now(Some(Reset), Error), Some(Some(Reset)));
+        assert_eq!(now(Some(Closed), Readable), Some(Some(Closed)));
+        assert_eq!(now(Some(Closed), Error), None);
+        assert_eq!(now(Some(Open), Readable), None);
+        assert_eq!(now(Some(Open), Error), None);
     }
 }

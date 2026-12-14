@@ -15,9 +15,12 @@
 use super::coalesce::WriteCoalescer;
 use crate::protocols::digest::TimingDigest;
 use crate::protocols::tls::{SslDigest, ALPN};
-use crate::protocols::{GetTransportState, Peek, Ssl, TransportState, UniqueID, UniqueIDType};
+use crate::protocols::{
+    GetTransportState, Peek, Ssl, TransportState, TransportWait, UniqueID, UniqueIDType,
+};
 use crate::tls::{self, ssl, tokio_ssl::SslStream as InnerSsl};
 use crate::utils::tls::{get_organization, get_serial};
+use futures::future::BoxFuture;
 use log::warn;
 use pingora_error::{ErrorType::*, OrErr, Result};
 use std::pin::Pin;
@@ -259,6 +262,10 @@ impl<T> Peek for SslStream<T> {}
 impl<T: GetTransportState> GetTransportState for SslStream<T> {
     fn get_transport_state(&self) -> Option<TransportState> {
         self.ssl.get_ref().get_transport_state()
+    }
+
+    fn wait_transport_state(&self, wait: TransportWait) -> BoxFuture<'_, Option<TransportState>> {
+        self.ssl.get_ref().wait_transport_state(wait)
     }
 }
 

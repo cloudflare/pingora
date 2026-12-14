@@ -43,7 +43,7 @@ use crate::protocols::http::{
     authority::validate_request_authority, body_buffer::FixedBuffer, date, DownstreamGone,
     HttpTask, ReusableHttpStream,
 };
-use crate::protocols::{Digest, SocketAddr, Stream, TransportState};
+use crate::protocols::{Digest, SocketAddr, Stream, TransportState, TransportWait};
 use crate::utils::{BufRef, KVRef};
 
 /// Tracks which writer is currently processing a task.
@@ -1344,33 +1344,70 @@ impl HttpSession {
         self.half_closed
     }
 
-    /// Checks once, without waiting, whether the client has left.
+    /// Checks once, without waiting, whether the client has left. It applies the rules of
+    /// [`Self::wait_downstream_gone`] to the state the stream shows now, and does not allocate.
+    /// A close or reset that the I/O driver has not processed yet is missed. It ignores Tokio's
+    /// cooperative budget, so a task that has spent its budget still gets an answer.
+    pub fn downstream_gone(&mut self) -> Option<DownstreamGone> {
+        let body_done = self.is_body_done();
+        let state = self.underlying_stream.get_transport_state();
+        match gone_check(state, body_done, self.abort_on_close) {
+            GoneCheck::Gone(gone) => Some(gone),
+            GoneCheck::IdleRead => {
+                // The read counts against Tokio's cooperative budget, which would make a task
+                // that spent it miss the answer.
+                let error = tokio::task::unconstrained(self.read_body_or_idle(true))
+                    .now_or_never()?
+                    .err()?;
+                Some(DownstreamGone::from_idle_error(&error))
+            }
+            GoneCheck::WatchForReset | GoneCheck::Undecided => None,
+        }
+    }
+
+    /// Waits until the client has left. It never returns for a client that stays.
     ///
-    /// On TCP and Unix sockets, with or without TLS, this asks the socket without reading data
-    /// from the socket:
+    /// On TCP and Unix sockets, with or without TLS, this waits on the socket without reading
+    /// data from the socket:
     ///
     /// - A reset means the client is gone.
     /// - A close means the client is gone only after pingora has read the whole request body,
     ///   and only if [`Self::set_abort_on_close`] is on (the default). Before then, pingora
     ///   cannot tell whether the client sent the whole body.
+    /// - Once data waits to be read, or the client closed while the close does not count, only a
+    ///   reset is seen: the socket cannot wait for a close alone while data waits. A TLS client
+    ///   that closes cleanly is in this case, since its `close_notify` waits unread before the
+    ///   TCP close, although [`Self::downstream_gone`] sees that close.
     /// - A TLS `close_notify` is not seen unless the TCP connection also closes.
-    /// - A close or reset that just happened can be missed.
     ///
-    /// On other streams, this tries one read, and only after the request body is read. If the
-    /// client sent more data, pingora keeps the byte it read as overread. With pipelining off,
-    /// the connection is then not reused, and this returns [`DownstreamGone::UnexpectedData`].
-    pub fn downstream_gone(&mut self) -> Option<DownstreamGone> {
-        match self.underlying_stream.get_transport_state() {
-            Some(TransportState::Reset) => Some(DownstreamGone::Reset),
-            Some(TransportState::Closed) => {
-                (self.abort_on_close && self.is_body_done()).then_some(DownstreamGone::Closed)
-            }
-            Some(TransportState::Open) => None,
-            None if self.is_body_done() => {
-                let error = self.read_body_or_idle(true).now_or_never()?.err()?;
-                Some(DownstreamGone::from_idle_error(&error))
-            }
-            None => None,
+    /// On other streams, this reads, and only after the request body is read. If the client sent
+    /// more data, pingora keeps the byte it read as overread. With pipelining off, the connection
+    /// is then not reused, and this returns [`DownstreamGone::UnexpectedData`].
+    ///
+    /// Dropping the future is safe.
+    pub async fn wait_downstream_gone(&mut self) -> DownstreamGone {
+        // Nothing reads the body while this borrows the session.
+        let body_done = self.is_body_done();
+        let abort_on_close = self.abort_on_close;
+        let stream = &self.underlying_stream;
+        let state = stream.wait_transport_state(TransportWait::Readable).await;
+        let mut check = gone_check(state, body_done, abort_on_close);
+        if matches!(check, GoneCheck::WatchForReset) {
+            // TODO: this misses a close behind unread data, such as a TLS `close_notify` and then
+            // a FIN, and a close after a read that left the socket's readable flag set with
+            // nothing queued, as TLS over an unbuffered stream can. The I/O driver still records
+            // the close, so checking `get_transport_state()` again on a timer would find both.
+            let state = stream.wait_transport_state(TransportWait::Error).await;
+            check = gone_check(state, body_done, abort_on_close);
+        }
+        match check {
+            GoneCheck::Gone(gone) => gone,
+            GoneCheck::IdleRead => match self.read_body_or_idle(true).await {
+                Err(error) => DownstreamGone::from_idle_error(&error),
+                // The idle read returns only errors.
+                Ok(_) => std::future::pending().await,
+            },
+            GoneCheck::WatchForReset | GoneCheck::Undecided => std::future::pending().await,
         }
     }
 
@@ -1898,6 +1935,34 @@ fn http_resp_header_to_buf(
 
     buf.put_slice(CRLF);
     Ok(())
+}
+
+/// What a transport state shows about the client, by the rules that
+/// [`HttpSession::downstream_gone`] and [`HttpSession::wait_downstream_gone`] share.
+enum GoneCheck {
+    Gone(DownstreamGone),
+    /// The stream cannot tell its state, and the body is read: only a read can tell.
+    IdleRead,
+    /// The client is still here as far as can be told. There is data to read, or a close that
+    /// does not count yet; either stays readable, so only a reset can show more.
+    WatchForReset,
+    /// The stream cannot tell its state, and the body is not read yet.
+    Undecided,
+}
+
+/// Applies the rules of [`HttpSession::wait_downstream_gone`] to `state`.
+fn gone_check(state: Option<TransportState>, body_done: bool, abort_on_close: bool) -> GoneCheck {
+    match state {
+        Some(TransportState::Reset) => GoneCheck::Gone(DownstreamGone::Reset),
+        // A close counts only once the whole body is read, since only then can pingora tell
+        // that the client sent all of it.
+        Some(TransportState::Closed) if abort_on_close && body_done => {
+            GoneCheck::Gone(DownstreamGone::Closed)
+        }
+        Some(TransportState::Open | TransportState::Closed) => GoneCheck::WatchForReset,
+        None if body_done => GoneCheck::IdleRead,
+        None => GoneCheck::Undecided,
+    }
 }
 
 #[cfg(test)]
@@ -4762,6 +4827,51 @@ mod test_downstream_gone {
         assert_eq!(&next, b"GET /next");
     }
 
+    #[tokio::test]
+    async fn wait_returns_when_the_client_closes() {
+        let (mut s, mut client) = tcp_session(GET).await;
+        let leave = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            client.shutdown().await.unwrap();
+        };
+        let (gone, ()) = tokio::join!(
+            timeout(Duration::from_secs(5), s.wait_downstream_gone()),
+            leave
+        );
+        assert_eq!(gone.unwrap(), DownstreamGone::Closed);
+    }
+
+    #[tokio::test]
+    async fn wait_sees_a_reset_after_unread_data() {
+        let (mut s, mut client) = tcp_session(POST).await;
+        let leave = async {
+            client.write_all(b"bo").await.unwrap();
+            // The wait sees the data before the reset.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            #[allow(deprecated)]
+            client.set_linger(Some(Duration::ZERO)).unwrap();
+            drop(client);
+        };
+        let (gone, ()) = tokio::join!(
+            timeout(Duration::from_secs(5), s.wait_downstream_gone()),
+            leave
+        );
+        assert_eq!(gone.unwrap(), DownstreamGone::Reset);
+        // Nothing was read.
+        assert!(!s.is_body_done());
+    }
+
+    #[tokio::test]
+    async fn wait_does_not_count_a_close_before_the_body_is_read() {
+        let (mut s, mut client) = tcp_session(POST).await;
+        client.write_all(b"bo").await.unwrap();
+        client.shutdown().await.unwrap();
+        wait_for_transport(&s, TransportState::Closed).await;
+        let waited = timeout(Duration::from_millis(100), s.wait_downstream_gone()).await;
+        assert!(waited.is_err(), "the close counted: {waited:?}");
+        assert_eq!(s.read_body_bytes().await.unwrap().unwrap(), &b"bo"[..]);
+    }
+
     // The mock stream cannot report its state, so these use the idle read.
 
     async fn mock_session(mock: &mut Builder) -> HttpSession {
@@ -4779,6 +4889,25 @@ mod test_downstream_gone {
         s.set_abort_on_close(false);
         assert_eq!(s.downstream_gone(), None);
         assert!(s.is_half_closed());
+    }
+
+    #[tokio::test]
+    async fn idle_read_answers_without_coop_budget() {
+        // A duplex stream cannot report its state either, and its reads count against the budget.
+        let (server, mut client) = tokio::io::duplex(1024);
+        client.write_all(GET).await.unwrap();
+        drop(client);
+        let mut s = HttpSession::new(Box::new(server));
+        s.read_request().await.unwrap();
+        let gone = std::future::poll_fn(|cx| {
+            while let std::task::Poll::Ready(restore) = tokio::task::coop::poll_proceed(cx) {
+                restore.made_progress();
+            }
+            assert!(!tokio::task::coop::has_budget_remaining());
+            std::task::Poll::Ready(s.downstream_gone())
+        })
+        .await;
+        assert_eq!(gone, Some(DownstreamGone::Closed));
     }
 
     #[tokio::test]

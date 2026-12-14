@@ -74,6 +74,7 @@ pub struct CTX {
     conn_reused: bool,
     upstream_client_addr: Option<SocketAddr>,
     upstream_server_addr: Option<SocketAddr>,
+    upstream_attempts: usize,
 }
 
 // Common logic for both ProxyHttp(s) types
@@ -141,7 +142,7 @@ impl ProxyHttp for ExampleProxyHttps {
     async fn upstream_peer(
         &self,
         session: &mut Session,
-        _ctx: &mut Self::CTX,
+        ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
         let session = session.as_downstream();
         let req = session.req_header();
@@ -150,7 +151,14 @@ impl ProxyHttp for ExampleProxyHttps {
             .headers
             .get("x-port")
             .map_or("8443", |v| v.to_str().unwrap());
-        let sni = req.headers.get("sni").map_or("", |v| v.to_str().unwrap());
+        let mut sni = req.headers.get("sni").map_or("", |v| v.to_str().unwrap());
+        // `x-sni-rotate: a,b` picks the next SNI on each attempt, so that the retries of one
+        // request alternate between peers.
+        if let Some(rotate) = req.headers.get("x-sni-rotate") {
+            let snis: Vec<&str> = rotate.to_str().unwrap().split(',').collect();
+            sni = snis[ctx.upstream_attempts % snis.len()];
+        }
+        ctx.upstream_attempts += 1;
         let alt = req
             .headers
             .get("alt")
@@ -209,6 +217,11 @@ impl ProxyHttp for ExampleProxyHttps {
         if session.get_header_bytes("x-h2") == b"true" {
             // default is 1, 1
             peer.options.set_http_version(2, 2);
+        } else if session.get_header_bytes("x-h2") == b"fallback" {
+            peer.options.set_http_version(2, 1);
+        }
+        if let Some(max_streams) = req.headers.get("x-h2-max-streams") {
+            peer.options.max_h2_streams = max_streams.to_str().unwrap().parse().unwrap();
         }
 
         Ok(peer)
@@ -2601,6 +2614,34 @@ fn test_main() {
         proxy_service_https_opt = Some(Box::new(proxy_service_https))
     }
 
+    let mut h2_downgrade_origin_opt: Option<Box<dyn ServiceWithDependents>> = None;
+    let mut invalid_h2_origin_opt: Option<Box<dyn ServiceWithDependents>> = None;
+
+    #[cfg(feature = "any_tls")]
+    {
+        let mut h2_downgrade_origin = pingora_core::services::listening::Service::new(
+            "h2 downgrade origin".to_string(),
+            H2DowngradeOrigin,
+        );
+        let cert_path = format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR"));
+        let key_path = format!("{}/tests/keys/key.pem", env!("CARGO_MANIFEST_DIR"));
+        let mut tls_settings =
+            pingora_core::listeners::tls::TlsSettings::intermediate(&cert_path, &key_path).unwrap();
+        tls_settings.enable_h2();
+        h2_downgrade_origin.add_tls_with_settings("127.0.0.1:6155", None, tls_settings);
+        h2_downgrade_origin_opt = Some(Box::new(h2_downgrade_origin));
+
+        let mut invalid_h2_origin = pingora_core::services::listening::Service::new(
+            "invalid h2 origin".to_string(),
+            InvalidH2Origin,
+        );
+        let mut tls_settings =
+            pingora_core::listeners::tls::TlsSettings::intermediate(&cert_path, &key_path).unwrap();
+        tls_settings.enable_h2();
+        invalid_h2_origin.add_tls_with_settings("127.0.0.1:6156", None, tls_settings);
+        invalid_h2_origin_opt = Some(Box::new(invalid_h2_origin));
+    }
+
     let mut proxy_service_cache =
         pingora_proxy::http_proxy_service(&my_server.configuration, ExampleProxyCache {});
     proxy_service_cache.add_tcp("0.0.0.0:6148");
@@ -2636,10 +2677,184 @@ fn test_main() {
     if let Some(proxy_service_https) = proxy_service_https_opt {
         services.push(proxy_service_https)
     }
+    if let Some(h2_downgrade_origin) = h2_downgrade_origin_opt {
+        services.push(h2_downgrade_origin)
+    }
+    if let Some(invalid_h2_origin) = invalid_h2_origin_opt {
+        services.push(invalid_h2_origin)
+    }
 
     set_compression_dict_path("tests/headers.dict");
     my_server.add_services(services);
     my_server.run_forever();
+}
+
+/// Events seen by the downgrade test origins, keyed by the first path segment of the request so
+/// that tests running in the same process do not see each other's counts.
+#[cfg(feature = "any_tls")]
+static H2_DOWNGRADE_EVENTS: once_cell::sync::Lazy<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
+#[cfg(feature = "any_tls")]
+fn count_h2_downgrade_event(path: &str, event: &str) {
+    let segment = path.trim_start_matches('/').split('/').next().unwrap_or("");
+    *H2_DOWNGRADE_EVENTS
+        .lock()
+        .unwrap()
+        .entry(format!("{segment}:{event}"))
+        .or_default() += 1;
+}
+
+/// Number of `event`s the downgrade test origins have seen for requests whose path starts with
+/// `/<segment>`. Events are `reset` (an h2 stream reset with `HTTP_1_1_REQUIRED`), `shared` (such
+/// a reset on an h2 connection that had already carried another stream) and `invalid` (an h2
+/// connection answered with an invalid frame).
+#[cfg(feature = "any_tls")]
+pub fn h2_downgrade_events(segment: &str, event: &str) -> usize {
+    H2_DOWNGRADE_EVENTS
+        .lock()
+        .unwrap()
+        .get(&format!("{segment}:{event}"))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// TLS origin that answers h2 streams with `RST_STREAM(HTTP_1_1_REQUIRED)` and keeps the
+/// connection open, and serves 200 to HTTP/1.1, like a server that needs renegotiation for a
+/// client certificate. Paths ending in `/h2ok` are served over h2 after a short delay instead, so
+/// that concurrent requests open several h2 connections.
+#[cfg(feature = "any_tls")]
+struct H2DowngradeOrigin;
+
+#[cfg(feature = "any_tls")]
+#[async_trait]
+impl pingora_core::apps::ServerApp for H2DowngradeOrigin {
+    async fn process_new(
+        self: &Arc<Self>,
+        mut session: pingora_core::protocols::Stream,
+        _shutdown: &pingora_core::server::ShutdownWatch,
+    ) -> Option<pingora_core::protocols::Stream> {
+        use pingora_core::protocols::ALPN;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        if session.selected_alpn_proto() == Some(ALPN::H2) {
+            let mut conn = h2::server::handshake(session).await.ok()?;
+            let mut streams = 0;
+            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                streams += 1;
+                let path = req.uri().path().to_string();
+                if path.ends_with("/h2ok") {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let resp = http::Response::builder()
+                            .status(200)
+                            .header("x-origin-proto", "h2")
+                            .body(())
+                            .unwrap();
+                        if let Ok(mut body) = respond.send_response(resp, false) {
+                            let _ = body.send_data(bytes::Bytes::from_static(b"ok"), true);
+                        }
+                    });
+                    continue;
+                }
+                count_h2_downgrade_event(&path, "reset");
+                if streams > 1 {
+                    count_h2_downgrade_event(&path, "shared");
+                }
+                respond.send_reset(h2::Reason::HTTP_1_1_REQUIRED);
+            }
+            return None;
+        }
+
+        let mut req = Vec::new();
+        let mut buf = [0; 1024];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = session.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            req.extend_from_slice(&buf[..n]);
+        }
+        session
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nx-origin-proto: h1\r\n\r\nok")
+            .await
+            .ok()?;
+        session.flush().await.ok()?;
+        Some(session)
+    }
+}
+
+/// TLS origin that answers every h2 request with an invalid frame, a connection-level
+/// `WINDOW_UPDATE` with a zero increment, which makes the client tear the connection down with
+/// `GOAWAY(PROTOCOL_ERROR)`. It serves 200 to HTTP/1.1.
+#[cfg(feature = "any_tls")]
+struct InvalidH2Origin;
+
+#[cfg(feature = "any_tls")]
+#[async_trait]
+impl pingora_core::apps::ServerApp for InvalidH2Origin {
+    async fn process_new(
+        self: &Arc<Self>,
+        mut session: pingora_core::protocols::Stream,
+        _shutdown: &pingora_core::server::ShutdownWatch,
+    ) -> Option<pingora_core::protocols::Stream> {
+        use pingora_core::protocols::ALPN;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PREFACE: usize = 24;
+        const HEADERS: u8 = 0x1;
+
+        let mut req = Vec::new();
+        let mut buf = [0; 1024];
+        if session.selected_alpn_proto() == Some(ALPN::H2) {
+            // Read frames until the request's HEADERS frame has arrived.
+            loop {
+                let mut pos = PREFACE;
+                let mut headers = None;
+                while req.len() >= pos + 9 {
+                    let len =
+                        u32::from_be_bytes([0, req[pos], req[pos + 1], req[pos + 2]]) as usize;
+                    if req[pos + 3] == HEADERS && req.len() >= pos + 9 + len {
+                        headers = Some(pos);
+                    }
+                    pos += 9 + len;
+                }
+                if headers.is_some() {
+                    break;
+                }
+                let n = session.read(&mut buf).await.ok()?;
+                if n == 0 {
+                    return None;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            count_h2_downgrade_event("/invalid", "invalid");
+            // An empty SETTINGS frame, then WINDOW_UPDATE(stream 0, increment 0).
+            let frames: [u8; 9 + 13] = [
+                0, 0, 0, 0x4, 0, 0, 0, 0, 0, //
+                0, 0, 4, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            session.write_all(&frames).await.ok()?;
+            session.flush().await.ok()?;
+            while session.read(&mut buf).await.ok()? > 0 {}
+            return None;
+        }
+
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = session.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            req.extend_from_slice(&buf[..n]);
+        }
+        session
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nx-origin-proto: h1\r\n\r\nok")
+            .await
+            .ok()?;
+        session.flush().await.ok()?;
+        Some(session)
+    }
 }
 
 pub struct Server {

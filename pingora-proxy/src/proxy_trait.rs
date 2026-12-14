@@ -189,6 +189,13 @@ where
     /// subrequest makes it treat the request that created it as gone only once that request
     /// stops receiving the subrequest's response, not as soon as it stops sending request input.
     ///
+    /// A request to an HTTP/1-only peer under connection admission
+    /// ([`PeerOptions::connect_admission`](pingora_core::upstreams::peer::PeerOptions::connect_admission))
+    /// stops waiting for its connection once its client leaves, with or without this opt-in,
+    /// unless caching is enabled for it. With caching enabled, a cache fill can still come of
+    /// the attempt, so the request keeps waiting, and with this opt-in it goes on without its
+    /// client as described below, as it does without admission.
+    ///
     /// The rest applies only once a client leaves before its response is completely delivered,
     /// while a cache fill can still produce an entry (a miss with an active cache writer, or
     /// streaming storage before the response's cache decision is made). The proxy then records

@@ -16,9 +16,9 @@
 
 use crate::protocols::tls::rustls::TlsStream;
 use crate::protocols::IO;
-use pingora_error::ErrorType::TLSHandshakeFailure;
+use pingora_error::ErrorType::{InvalidCert, TLSHandshakeFailure};
 use pingora_error::{Error, OrErr, Result};
-use pingora_rustls::TlsConnector;
+use pingora_rustls::{RusTlsError, TlsConnector};
 
 // Perform the TLS handshake for the given connection with the given configuration
 pub async fn handshake<S: IO>(
@@ -35,7 +35,23 @@ pub async fn handshake<S: IO>(
         Ok(()) => Ok(stream),
         Err(e) => {
             let context = format!("TLS connect() failed: {e}, SNI: {domain}");
-            Error::e_explain(TLSHandshakeFailure, context)
+            // As with the other TLS backends, a rejected server certificate has its own type.
+            let etype = if cert_rejected(&e) {
+                InvalidCert
+            } else {
+                TLSHandshakeFailure
+            };
+            Error::e_explain(etype, context)
         }
     }
+}
+
+/// Whether the handshake failed because the server certificate was rejected.
+fn cert_rejected(e: &Error) -> bool {
+    let rustls_error = e
+        .root_cause()
+        .downcast_ref::<std::io::Error>()
+        .and_then(|io| io.get_ref())
+        .and_then(|inner| inner.downcast_ref::<RusTlsError>());
+    matches!(rustls_error, Some(RusTlsError::InvalidCertificate(_)))
 }

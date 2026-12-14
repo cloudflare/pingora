@@ -1302,6 +1302,16 @@ pub mod range_filter {
                 // start is empty, this changes the meaning of the value of `end`
                 // Now it means to read the last `end` bytes
                 if let Some(end) = end {
+                    if end == 0 {
+                        // A zero suffix-length is unsatisfiable (RFC 9110 §14.1.2)
+                        continue;
+                    }
+                    if content_length == 0 {
+                        // A non-zero suffix-length is satisfiable even for an empty
+                        // representation (RFC 9110 §14.1.2), but no Content-Range can
+                        // describe zero bytes, so serve the whole (empty) representation.
+                        return RangeType::None;
+                    }
                     if content_length >= end {
                         (content_length - end)..content_length
                     } else {
@@ -1375,6 +1385,23 @@ pub mod range_filter {
             RangeType::new_single(0, 10)
         );
         assert_eq!(parse_range_header(b"bytes=-", 10, None), RangeType::Invalid);
+        // zero-length suffixes select no bytes
+        assert_eq!(
+            parse_range_header(b"bytes=-0", 10, None),
+            RangeType::Invalid
+        );
+        // a non-zero suffix of an empty representation is satisfiable, but has no range to send
+        assert_eq!(parse_range_header(b"bytes=-5", 0, None), RangeType::None);
+        assert_eq!(
+            parse_range_header(b"bytes=0-1,-5", 0, None),
+            RangeType::None
+        );
+        // with no suffix, nothing is satisfiable in an empty representation
+        assert_eq!(parse_range_header(b"bytes=0-", 0, None), RangeType::Invalid);
+        assert_eq!(
+            parse_range_header(b"bytes=0-1,-0", 10, None),
+            RangeType::new_single(0, 2)
+        );
         assert_eq!(parse_range_header(b"bytes=", 10, None), RangeType::Invalid);
         assert_eq!(
             parse_range_header(b"bytes=  ", 10, None),
@@ -1489,18 +1516,40 @@ pub mod range_filter {
         )
     }
 
-    // For Multipart Requests, we need to know the boundary, content length and type across
-    // the headers and the body. So let us store this information as part of the range
+    /// Framing state for a `multipart/byteranges` response.
+    ///
+    /// The boundary, content type, and representation length are needed by both
+    /// the response header (to advertise `Content-Length`) and the body (to frame
+    /// each part), so they are carried together with the ranges.
+    ///
+    /// [`Self::calculate_multipart_length`], [`Self::part_header`], and
+    /// [`Self::closing_boundary`] share one formatter, so the advertised length
+    /// always matches the framing bytes written into the body.
     #[derive(Debug, Eq, PartialEq, Clone)]
     pub struct MultiRangeInfo {
+        /// Half-open byte ranges to serve, which must be non-empty, ascending,
+        /// and disjoint.
         pub ranges: Vec<Range<usize>>,
         pub boundary: String,
         total_length: usize,
         pub content_type: Option<String>,
     }
 
+    /// A [`std::fmt::Write`] sink that counts bytes instead of storing them.
+    struct ByteCounter(usize);
+
+    impl std::fmt::Write for ByteCounter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.checked_add(s.len()).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+
     impl MultiRangeInfo {
-        // Create a new MultiRangeInfo, when we just have the ranges
+        /// Create a new `MultiRangeInfo` with a random boundary.
+        ///
+        /// Call [`Self::set_total_length`] before computing the length or framing
+        /// any part.
         pub fn new(ranges: Vec<Range<usize>>) -> Self {
             Self {
                 ranges,
@@ -1525,32 +1574,130 @@ pub mod range_filter {
             let mut rng: rand::prelude::ThreadRng = rand::thread_rng();
             format!("{:016x}", rng.gen::<u64>())
         }
-        pub fn calculate_multipart_length(&self) -> usize {
-            let mut total_length = 0;
-            let content_type = self.content_type.as_ref();
-            for range in self.ranges.clone() {
-                // Each part should have
-                // \r\n--boundary\r\n                         --> 4 + boundary.len() (16) + 2 = 20
-                // Content-Type: original-content-type\r\n    --> 14 + content_type.len() + 2
-                // Content-Range: bytes start-end/total\r\n   --> Variable +2
-                // \r\n                                       --> 2
-                // [data]                                     --> data.len()
-                total_length += 4 + self.boundary.len() + 2;
-                total_length += content_type.map_or(0, |ct| 14 + ct.len() + 2);
-                total_length += format!(
-                    "Content-Range: bytes {}-{}/{}",
-                    range.start,
-                    range.end - 1,
-                    self.total_length
+        /// Total length of the `multipart/byteranges` body: every part header,
+        /// every part's data, and the closing boundary.
+        ///
+        /// Returns an error instead of a length when there are no ranges, when
+        /// a range is empty, inverted, extends past the representation length,
+        /// or is not ascending and disjoint with the one before it, or when the
+        /// total overflows `usize`.
+        pub fn calculate_multipart_length(&self) -> Result<usize> {
+            self.validate_ranges()?;
+
+            let overflow = || {
+                Error::explain(
+                    InternalError,
+                    format!(
+                        "multipart length overflows usize: ranges={}, total_length={}",
+                        self.ranges.len(),
+                        self.total_length
+                    ),
                 )
-                .len()
-                    + 2;
-                total_length += 2;
-                total_length += range.end - range.start;
+            };
+            let mut counter = ByteCounter(0);
+            for range in &self.ranges {
+                self.write_part_header(&mut counter, range)
+                    .map_err(|_| overflow())?;
+                counter.0 = counter.0.checked_add(range.len()).ok_or_else(overflow)?;
             }
-            // Final boundary: "\r\n--<boundary>--\r\n"
-            total_length += 4 + self.boundary.len() + 4;
-            total_length
+            self.write_closing_boundary(&mut counter)
+                .map_err(|_| overflow())?;
+            Ok(counter.0)
+        }
+
+        /// The MIME part header that precedes the data of the range at `index`
+        /// in [`Self::ranges`].
+        ///
+        /// Returns an error when `index` is out of bounds, or when the range
+        /// there is empty, inverted, extends past the representation length, or
+        /// is not ascending and disjoint with the one before it.
+        pub fn part_header(&self, index: usize) -> Result<Bytes> {
+            let range = self.validated_range(index)?;
+            Ok(self.format_part_header(range))
+        }
+
+        /// The closing boundary that ends the body after the last part.
+        pub fn closing_boundary(&self) -> Bytes {
+            let mut boundary = String::new();
+            // Writing to a `String` cannot fail.
+            let _ = self.write_closing_boundary(&mut boundary);
+            Bytes::from(boundary)
+        }
+
+        fn validate_ranges(&self) -> Result<()> {
+            if self.ranges.is_empty() {
+                return Error::e_explain(InternalError, "multipart response has no ranges");
+            }
+            for index in 0..self.ranges.len() {
+                self.validated_range(index)?;
+            }
+            Ok(())
+        }
+
+        /// The range at `index`, if it can be framed: non-empty, within the
+        /// representation, and after the end of the range before it.
+        fn validated_range(&self, index: usize) -> Result<&Range<usize>> {
+            let Some(range) = self.ranges.get(index) else {
+                return Error::e_explain(
+                    InternalError,
+                    format!(
+                        "multipart range index {index} out of bounds: ranges={}",
+                        self.ranges.len()
+                    ),
+                );
+            };
+            let previous_end = index
+                .checked_sub(1)
+                .and_then(|previous| self.ranges.get(previous))
+                .map_or(0, |previous| previous.end);
+            if range.is_empty() || range.start < previous_end || range.end > self.total_length {
+                return Error::e_explain(
+                    InternalError,
+                    format!(
+                        "invalid multipart range {range:?}: previous_end={previous_end}, total_length={}",
+                        self.total_length
+                    ),
+                );
+            }
+            Ok(range)
+        }
+
+        /// Formats the part header for `range` without validating it. The body
+        /// filter uses this for ranges already validated by
+        /// [`range_header_filter`].
+        fn format_part_header(&self, range: &Range<usize>) -> Bytes {
+            let mut header = String::new();
+            // Writing to a `String` cannot fail.
+            let _ = self.write_part_header(&mut header, range);
+            Bytes::from(header)
+        }
+
+        // Per RFC 9110 §14.6 and RFC 2046 §5.1.1:
+        // \r\n--{boundary}\r\n
+        // Content-Type: {content_type}\r\n          (only when known)
+        // Content-Range: bytes {start}-{end}/{total}\r\n
+        // \r\n
+        fn write_part_header(
+            &self,
+            w: &mut impl std::fmt::Write,
+            range: &Range<usize>,
+        ) -> std::fmt::Result {
+            write!(w, "\r\n--{}\r\n", self.boundary)?;
+            if let Some(content_type) = &self.content_type {
+                write!(w, "Content-Type: {content_type}\r\n")?;
+            }
+            write!(
+                w,
+                "Content-Range: bytes {}-{}/{}\r\n\r\n",
+                range.start,
+                // range end is inclusive
+                range.end.saturating_sub(1),
+                self.total_length
+            )
+        }
+
+        fn write_closing_boundary(&self, w: &mut impl std::fmt::Write) -> std::fmt::Result {
+            write!(w, "\r\n--{}--\r\n", self.boundary)
         }
     }
     #[derive(Debug, Eq, PartialEq, Clone)]
@@ -1688,7 +1835,21 @@ pub mod range_filter {
                 multi_range_info.set_total_length(content_length);
                 multi_range_info.set_content_type(content_type.to_string());
 
-                let total_length = multi_range_info.calculate_multipart_length();
+                let total_length = match multi_range_info.calculate_multipart_length() {
+                    Ok(total_length) => total_length,
+                    Err(e) => {
+                        // The parser only yields non-empty, ascending, disjoint ranges
+                        // within the representation, so this is reachable only when
+                        // the framed length overflows `usize`, which requires the
+                        // origin to advertise a near-`usize::MAX` Content-Length.
+                        // Serving the whole representation is still correct. Logged at
+                        // debug because the origin, not the proxy, controls it.
+                        debug!("declining multipart range response: {e}");
+                        resp.insert_header(&ACCEPT_RANGES, "bytes")
+                            .expect("static Accept-Ranges header is valid");
+                        return RangeType::None;
+                    }
+                };
 
                 resp.set_status(StatusCode::PARTIAL_CONTENT).unwrap();
                 resp.remove_header(&ACCEPT_RANGES);
@@ -1883,6 +2044,37 @@ pub mod range_filter {
         assert!(resp.headers.get("accept-ranges").is_none());
         assert!(resp.headers.get("content-encoding").is_none());
         assert!(resp.headers.get("transfer-encoding").is_none());
+
+        // a zero-length suffix is dropped, leaving a single range
+        let mut req = gen_req();
+        req.insert_header("Range", "bytes=0-1,-0").unwrap();
+        let mut resp = gen_resp();
+        let result = range_header_filter(&req, &mut resp, None);
+        assert_eq!(result, RangeType::new_single(0, 2));
+        assert_eq!(resp.status.as_u16(), 206);
+        assert_eq!(resp.headers.get("content-range").unwrap(), "bytes 0-1/10");
+        assert_eq!(resp.headers.get("content-length").unwrap(), "2");
+
+        // a lone zero-length suffix is unsatisfiable
+        let mut req = gen_req();
+        req.insert_header("Range", "bytes=-0").unwrap();
+        let mut resp = gen_resp();
+        let result = range_header_filter(&req, &mut resp, None);
+        assert_eq!(result, RangeType::Invalid);
+        assert_eq!(resp.status.as_u16(), 416);
+        assert_eq!(resp.headers.get("content-range").unwrap(), "bytes */10");
+
+        // a non-zero suffix of an empty representation serves the whole (empty) body
+        let mut req = gen_req();
+        req.insert_header("Range", "bytes=-5").unwrap();
+        let mut resp = ResponseHeader::build(200, Some(1)).unwrap();
+        resp.append_header("Content-Length", "0").unwrap();
+        let result = range_header_filter(&req, &mut resp, None);
+        assert_eq!(result, RangeType::None);
+        assert_eq!(resp.status.as_u16(), 200);
+        assert_eq!(resp.headers.get("content-length").unwrap(), "0");
+        assert!(resp.headers.get("content-range").is_none());
+        assert_eq!(resp.headers.get("accept-ranges").unwrap(), "bytes");
     }
 
     #[test]
@@ -2086,9 +2278,9 @@ pub mod range_filter {
         }
 
         // Emit final boundary footer for multipart requests
-        pub fn finalize(&self, boundary: &String) -> Option<Bytes> {
-            if let RangeType::Multi(_) = self.range {
-                Some(Bytes::from(format!("\r\n--{boundary}--\r\n")))
+        pub fn finalize(&self) -> Option<Bytes> {
+            if let RangeType::Multi(multi_part_info) = &self.range {
+                Some(multi_part_info.closing_boundary())
             } else {
                 None
             }
@@ -2135,24 +2327,6 @@ pub mod range_filter {
             }
         }
 
-        // Returns the multipart header for a given range
-        fn build_multipart_header(
-            &self,
-            range: &Range<usize>,
-            boundary: &str,
-            total_length: &usize,
-            content_type: Option<&str>,
-        ) -> Bytes {
-            Bytes::from(format!(
-                "\r\n--{}\r\n{}Content-Range: bytes {}-{}/{}\r\n\r\n",
-                boundary,
-                content_type.map_or(String::new(), |ct| format!("Content-Type: {ct}\r\n")),
-                range.start,
-                range.end - 1,
-                total_length
-            ))
-        }
-
         // Return true if chunk includes the start of the given range
         fn current_chunk_includes_range_start(
             &self,
@@ -2196,19 +2370,14 @@ pub mod range_filter {
                     Self::filter_range_data(range.start, range.end, current, data.clone())
                 {
                     if self.current_chunk_includes_range_start(range, current, data_len) {
-                        result.extend_from_slice(&self.build_multipart_header(
-                            range,
-                            multi_part_info.boundary.as_ref(),
-                            &multi_part_info.total_length,
-                            multi_part_info.content_type.as_deref(),
-                        ));
+                        result.extend_from_slice(&multi_part_info.format_part_header(range));
                     }
                     // Emit the actual data bytes
                     result.extend_from_slice(&sliced);
                     if self.current_chunk_includes_range_end(range, current, data_len) {
                         // If this was the last range, we should emit the final footer too
                         if range == final_range {
-                            if let Some(final_chunk) = self.finalize(&multi_part_info.boundary) {
+                            if let Some(final_chunk) = self.finalize() {
                                 result.extend_from_slice(&final_chunk);
                             }
                         }
@@ -2274,7 +2443,7 @@ pub mod range_filter {
 
         // Pass the whole body in one chunk
         let output = body_filter.filter_body(Some(data)).unwrap();
-        let footer = body_filter.finalize(&multi_range_info.boundary).unwrap();
+        let footer = body_filter.finalize().unwrap();
 
         // Convert to String so that we can inspect whole response
         let output_str = str::from_utf8(&output).unwrap();
@@ -2337,7 +2506,7 @@ pub mod range_filter {
                 collected_bytes.extend_from_slice(&filtered);
             }
         }
-        if let Some(final_boundary) = body_filter.finalize(&multi_range_info.boundary) {
+        if let Some(final_boundary) = body_filter.finalize() {
             collected_bytes.extend_from_slice(&final_boundary);
         }
 
@@ -2401,7 +2570,7 @@ pub mod range_filter {
                 collected_bytes.extend_from_slice(&filtered);
             }
         }
-        if let Some(final_boundary) = body_filter.finalize(&multi_range_info.boundary) {
+        if let Some(final_boundary) = body_filter.finalize() {
             collected_bytes.extend_from_slice(&final_boundary);
         }
 
@@ -2446,6 +2615,120 @@ pub mod range_filter {
             output_str.ends_with(&format!("\r\n--{}--\r\n", boundary)),
             "Missing final boundary"
         );
+    }
+
+    #[test]
+    fn test_multipart_content_length_matches_body() {
+        // Range ends of varying digit widths so each part header has a different length.
+        const RANGE: &str = "bytes=0-0,9-99,100-999,1000-1499";
+        let body: Vec<u8> = (0..1500u32).map(|i| (i % 251) as u8).collect();
+
+        for content_type in [None, Some("text/plain")] {
+            for chunk_size in [1, 7, 1000, body.len()] {
+                let mut req = RequestHeader::build(http::Method::GET, b"/", Some(1)).unwrap();
+                req.append_header("Range", RANGE).unwrap();
+                let mut resp = ResponseHeader::build(200, Some(1)).unwrap();
+                resp.append_header("Content-Length", body.len()).unwrap();
+                if let Some(content_type) = content_type {
+                    resp.append_header("Content-Type", content_type).unwrap();
+                }
+
+                let range = range_header_filter(&req, &mut resp, None);
+                assert!(matches!(range, RangeType::Multi(_)));
+                let advertised: usize = resp
+                    .headers
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| parse_number(v.as_bytes()))
+                    .expect("multipart response has a Content-Length");
+
+                let mut body_filter = RangeBodyFilter::new_range(range);
+                let mut sent = BytesMut::new();
+                for chunk in body.chunks(chunk_size) {
+                    if let Some(out) = body_filter.filter_body(Some(Bytes::copy_from_slice(chunk)))
+                    {
+                        sent.extend_from_slice(&out);
+                    }
+                }
+
+                assert_eq!(
+                    advertised,
+                    sent.len(),
+                    "content_type={content_type:?} chunk_size={chunk_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_multipart_length_rejects_unframable_ranges() {
+        fn length(ranges: Vec<Range<usize>>, total_length: usize) -> Result<usize> {
+            let mut info = MultiRangeInfo::new(ranges);
+            info.set_total_length(total_length);
+            info.calculate_multipart_length()
+        }
+
+        // Control: the same shape of input succeeds when the ranges are framable.
+        assert!(length(vec![0..2, 4..10], 10).is_ok());
+
+        let unframable = [
+            ("no ranges", vec![], 10),
+            ("empty range", vec![0..2, Range { start: 5, end: 5 }], 10),
+            ("inverted range", vec![0..2, Range { start: 6, end: 4 }], 10),
+            ("past the end", vec![0..2, 8..11], 10),
+            ("start past the end", vec![0..2, 12..14], 10),
+            ("overlapping", vec![0..5, 3..8], 10),
+            ("descending", vec![5..8, 0..2], 10),
+            ("total length unset", vec![0..2, 4..6], 0),
+            (
+                "length overflows",
+                vec![0..usize::MAX - 1, usize::MAX - 1..usize::MAX],
+                usize::MAX,
+            ),
+        ];
+        for (case, ranges, total_length) in unframable {
+            let result = length(ranges, total_length);
+            assert!(result.is_err(), "{case}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn test_part_header_frames_only_valid_ranges() {
+        let mut info = MultiRangeInfo::new(vec![0..2, 4..10]);
+        info.set_total_length(10);
+        info.set_content_type("text/plain".to_string());
+
+        // Framing every part by index reproduces the advertised length.
+        let data_len: usize = info.ranges.iter().map(Range::len).sum();
+        let framing_len: usize = (0..info.ranges.len())
+            .map(|index| info.part_header(index).unwrap().len())
+            .sum::<usize>()
+            + info.closing_boundary().len();
+        assert_eq!(
+            framing_len + data_len,
+            info.calculate_multipart_length().unwrap()
+        );
+        assert_eq!(
+            info.part_header(1).unwrap(),
+            format!(
+                "\r\n--{}\r\nContent-Type: text/plain\r\nContent-Range: bytes 4-9/10\r\n\r\n",
+                info.boundary
+            )
+        );
+
+        let unframable = [
+            ("index out of bounds", vec![0..2, 4..10], 2),
+            ("empty range", vec![0..2, Range { start: 5, end: 5 }], 1),
+            ("inverted range", vec![0..2, Range { start: 6, end: 4 }], 1),
+            ("past the end", vec![0..2, 8..11], 1),
+            ("overlapping", vec![0..5, 3..8], 1),
+            ("descending", vec![5..8, 0..2], 1),
+        ];
+        for (case, ranges, index) in unframable {
+            let mut info = MultiRangeInfo::new(ranges);
+            info.set_total_length(10);
+            let result = info.part_header(index);
+            assert!(result.is_err(), "{case}: {result:?}");
+        }
     }
 
     #[test]
