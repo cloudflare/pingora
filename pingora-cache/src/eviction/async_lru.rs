@@ -27,7 +27,7 @@ use crate::key::CompactCacheKey;
 
 use async_trait::async_trait;
 use pingora_core::server::ShutdownWatch;
-use pingora_error::{ErrorType::*, OrErr, Result};
+use pingora_error::{ErrorType::*, OkOrErr, OrErr, Result};
 use pingora_lru::{
     async_lru::{hash_key, AsyncEvictionCallback, AsyncLru},
     persistence,
@@ -201,7 +201,14 @@ impl<const N: usize> Manager<N> {
         use serde::ser::SerializeSeq;
         use serde::ser::Serializer as _;
 
-        let items = self.lru.snapshot_shard(shard).await.unwrap_or_default();
+        // An empty shard can be saved, but a missing reply must leave the last file intact.
+        let items = self
+            .lru
+            .snapshot_shard(shard)
+            .await
+            .or_err_with(InternalError, || {
+                format!("async LRU snapshot unavailable for shard {shard}")
+            })?;
         let mut ser = Serializer::new(vec![]);
         let mut seq = ser
             .serialize_seq(Some(items.len()))
@@ -426,6 +433,46 @@ mod tests {
         EvictionManager::remove(&manager, CacheEntryKeyRef::from_entry_id(&key, Some(id)));
         manager.shard_weight(0).await;
         assert_eq!(manager.total_size(), 0);
+    }
+
+    #[tokio::test]
+    async fn save_after_shutdown_preserves_previous_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "pingora-async-lru-shutdown-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.to_str().unwrap();
+        let build = |rx| {
+            Manager::<1>::builder(
+                100,
+                Arc::new(|_key: CacheEntryKey, _weight| async {}),
+                rx,
+                tokio::runtime::Handle::current(),
+            )
+            .build()
+        };
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let manager = build(rx);
+        // A live shard with no entries is still a valid snapshot.
+        manager.save(path).await.unwrap();
+        let key = CacheKey::new("saved", "1").to_compact();
+        manager.increment_weight(&key, 7, None);
+        manager.save(path).await.unwrap();
+
+        shutdown.send(true).unwrap();
+        shutdown.closed().await;
+        let result = manager.save(path).await;
+
+        let (_shutdown, rx) = tokio::sync::watch::channel(false);
+        let restored = build(rx);
+        restored.load(path).await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(restored.shard_weight(0).await, Some(7));
+        assert_eq!(restored.peek_weight(&CacheEntryKey::key_only(key)), Some(7));
+        assert!(result.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
