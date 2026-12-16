@@ -57,9 +57,12 @@ pub fn get_organization_x509(x509cert: &X509Certificate<'_>) -> Option<String> {
 
 /// Return the organization associated with the X509 certificate (as bytes).
 /// see https://en.wikipedia.org/wiki/X.509#Structure_of_a_certificate
+///
+/// Returns an [`InvalidCert`](pingora_error::ErrorType::InvalidCert) error if `cert` is not a
+/// valid DER-encoded certificate.
 pub fn get_organization_serial_bytes(cert: &[u8]) -> Result<(Option<String>, String)> {
     let (_, x509cert) = x509_parser::certificate::X509Certificate::from_der(cert)
-        .expect("Failed to parse certificate from DER format.");
+        .or_err(InvalidCert, "failed to parse DER certificate")?;
 
     get_organization_serial_x509(&x509cert)
 }
@@ -278,5 +281,20 @@ mod tests {
         let err = WrappedX509::parse(der).unwrap_err();
         assert_eq!(err.etype(), &InvalidCert);
         assert!(err.to_string().contains("trailing bytes"), "{err}");
+    }
+
+    #[test]
+    fn test_organization_serial_bytes_valid_der() {
+        let der = server_cert_der();
+        let cert = WrappedX509::parse(der.clone()).unwrap();
+        let (organization, serial) = get_organization_serial_bytes(&der).unwrap();
+        assert_eq!(organization, get_organization(&cert));
+        assert_eq!(serial, get_serial(&cert).unwrap());
+    }
+
+    #[test]
+    fn test_organization_serial_bytes_invalid_der() {
+        let err = get_organization_serial_bytes(&[0xff, 0x00, 0xde, 0xad]).unwrap_err();
+        assert_eq!(err.etype(), &InvalidCert);
     }
 }
