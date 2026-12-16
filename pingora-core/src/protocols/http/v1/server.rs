@@ -952,14 +952,24 @@ impl HttpSession {
         Ok(Some((write_buf.freeze(), should_flush)))
     }
 
-    fn init_body_writer(&mut self, header: &ResponseHeader) {
+    fn init_body_writer(&mut self, header: &mut ResponseHeader) {
         use http::StatusCode;
-        /* the following responses don't have body 204, 304, and HEAD */
+        /* the following responses don't have body 204, 205, 304, and HEAD */
         if matches!(
             header.status,
-            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
         ) || self.get_method() == Some(&Method::HEAD)
         {
+            // A 205 must not carry content, and unlike 204 and 304 it is not exempt from HTTP/1
+            // framing (RFC 9112 6.3). Leaving the origin's `Content-Length` or `Transfer-Encoding` in
+            // place would advertise a body that never arrives, so the header says the body is empty.
+            if header.status == StatusCode::RESET_CONTENT {
+                header.remove_header(&http::header::TRANSFER_ENCODING);
+                header.remove_header(&http::header::CONTENT_LENGTH);
+                if let Err(e) = header.insert_header(http::header::CONTENT_LENGTH, "0") {
+                    warn!("failed to set Content-Length: 0 on a 205 response: {e}");
+                }
+            }
             self.body_writer.init_content_length(0);
             return;
         }
@@ -3845,6 +3855,67 @@ mod test_proxy_tasks {
              (body_writer.finished() is true). Got flush_before={flush_before}, \
              flush_after={flush_after}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_205_response_with_content_length_is_bodyless() {
+        init_log();
+
+        let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        // RFC 9110 15.3.6: a 205 must not carry content, and RFC 9112 6.3 does not exempt it from
+        // framing, so the origin's Content-Length must not survive as a promise of five bytes.
+        let expected_header = b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n";
+
+        let mock_io = Builder::new().read(request).write(expected_header).build();
+        let (flush_mock, flush_count) = FlushTrackingMock::new(mock_io);
+        let mut http_stream = HttpSession::new(Box::new(flush_mock));
+        http_stream.update_resp_headers = false;
+
+        http_stream.read_request().await.unwrap();
+
+        let mut header = ResponseHeader::build(StatusCode::RESET_CONTENT, Some(2)).unwrap();
+        header.insert_header("Content-Length", "5").unwrap();
+        http_stream.send_proxy_task(HttpTask::Header(Box::new(header), true));
+
+        let flush_before = FlushTrackingMock::flush_count(&flush_count);
+        let end_stream = http_stream.write_proxy_tasks().await.unwrap();
+        let flush_after = FlushTrackingMock::flush_count(&flush_count);
+
+        assert!(
+            end_stream,
+            "205 response should be end of stream: a 205 has no body, so the writer must not wait for \
+             the five bytes its Content-Length advertises"
+        );
+        assert!(
+            flush_after > flush_before,
+            "Should flush after writing the 205 response header"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_205_response_with_chunked_encoding_is_bodyless() {
+        init_log();
+
+        let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        // A chunked 205 must not go out still advertising a chunked body with no terminator behind it.
+        let expected_header = b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n";
+
+        let mock_io = Builder::new().read(request).write(expected_header).build();
+        let (flush_mock, _flush_count) = FlushTrackingMock::new(mock_io);
+        let mut http_stream = HttpSession::new(Box::new(flush_mock));
+        http_stream.update_resp_headers = false;
+
+        http_stream.read_request().await.unwrap();
+
+        let mut header = ResponseHeader::build(StatusCode::RESET_CONTENT, Some(2)).unwrap();
+        header
+            .insert_header("Transfer-Encoding", "chunked")
+            .unwrap();
+        http_stream.send_proxy_task(HttpTask::Header(Box::new(header), true));
+
+        let end_stream = http_stream.write_proxy_tasks().await.unwrap();
+
+        assert!(end_stream, "chunked 205 response should be end of stream");
     }
 
     #[tokio::test]
