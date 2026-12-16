@@ -590,6 +590,14 @@ pub struct PeerOptions {
     /// use Arc because Clone is required but not allowed in trait object
     pub tracer: Option<Tracer>,
     /// A custom L4 connector to use to establish new L4 connections
+    ///
+    /// It runs only when a new connection is established, not for connections reused from the
+    /// pool. It is not part of the connection reuse key either, so a pooled connection established
+    /// without it, or with another connector, can be reused for this peer and skip it, and a
+    /// connection it established can be reused for a peer with another connector or none. When a
+    /// connection must stay with the peers it was made for, for example because the connector
+    /// writes a per-client PROXY protocol header, give those peers their own reuse key. For
+    /// [`HttpPeer`], use a distinct `group_key` to keep them apart.
     pub custom_l4: Option<Arc<dyn L4Connect + Send + Sync>>,
     #[derivative(Debug = "ignore")]
     pub upstream_tcp_sock_tweak_hook:
@@ -1081,6 +1089,35 @@ mod tests {
         assert_ne!(custom_a.reuse_hash(), custom_b.reuse_hash());
         assert_eq!(custom_a.reuse_hash(), same_as_a.reuse_hash());
         assert_ne!(custom_a.reuse_hash(), h1_only.reuse_hash());
+    }
+
+    /// `custom_l4` is not part of the reuse key, as its documentation says, so peers that differ
+    /// only in their connector share connections unless a distinct `group_key` separates them.
+    #[test]
+    fn custom_l4_is_not_part_of_the_reuse_key_but_group_key_separates_peers() {
+        use crate::protocols::l4::stream::Stream;
+
+        #[derive(Debug)]
+        struct ClientDialer(u16);
+        #[async_trait::async_trait]
+        impl L4Connect for ClientDialer {
+            async fn connect(&self, _addr: &SocketAddr) -> Result<Stream> {
+                unreachable!("connector {} is never dialed", self.0)
+            }
+        }
+
+        let peer = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
+        let mut client_a = peer.clone();
+        client_a.options.custom_l4 = Some(Arc::new(ClientDialer(1)));
+        let mut client_b = peer.clone();
+        client_b.options.custom_l4 = Some(Arc::new(ClientDialer(2)));
+
+        assert_eq!(peer.reuse_hash(), client_a.reuse_hash());
+        assert_eq!(client_a.reuse_hash(), client_b.reuse_hash());
+
+        client_a.group_key = 1;
+        client_b.group_key = 2;
+        assert_ne!(client_a.reuse_hash(), client_b.reuse_hash());
     }
 
     #[test]
