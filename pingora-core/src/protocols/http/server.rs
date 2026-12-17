@@ -178,6 +178,7 @@ where
     /// else with the session.
     /// - `Ok(true)`: successful
     /// - `Ok(false)`: client exit without sending any bytes. This is normal on reused connection.
+    ///   It is also the result when an HTTP/1 header read timeout ran out before any bytes came.
     ///   In this case the user should give up this session.
     pub async fn read_request(&mut self) -> Result<bool> {
         match self {
@@ -429,12 +430,23 @@ where
         }
     }
 
-    /// Set how long a whole HTTP/1 request head may take to arrive, from its first bytes.
+    /// Set how long a whole HTTP/1 request head may take to arrive, from its first bytes, or
+    /// from the first `read_request` call on the first request of a new connection.
     ///
     /// This is a no-op for non-HTTP/1 sessions.
     pub fn set_h1_header_read_timeout(&mut self, timeout: Option<Duration>) {
         if let Self::H1(session) = self {
             session.set_header_read_timeout(timeout);
+        }
+    }
+
+    /// Make the HTTP/1 header read timeout also cover the wait for the first byte of the
+    /// request, as for the first request on a new connection.
+    ///
+    /// This is a no-op for non-HTTP/1 sessions.
+    pub(crate) fn set_h1_header_read_timeout_covers_wait(&mut self, covers_wait: bool) {
+        if let Self::H1(session) = self {
+            session.set_header_read_timeout_covers_wait(covers_wait);
         }
     }
 

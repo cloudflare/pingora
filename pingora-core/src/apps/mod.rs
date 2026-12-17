@@ -95,10 +95,18 @@ pub struct HttpServerOptions {
     /// Pingora's byte-size limit for the complete request head.
     pub h1_header_count_limit: HeaderLimit,
 
-    /// How long a whole HTTP/1 request head may take to arrive, counted from its first bytes.
-    /// A client that sends its head slowly is cut off when this runs out, however often it
-    /// sends a byte. The wait for a request on an idle connection is not included: the
-    /// keepalive or read timeout covers it. HTTP/2 and the TLS handshake are not covered.
+    /// How long a whole HTTP/1 request head may take to arrive. A client that sends its head
+    /// slowly is cut off when this runs out, however often it sends a byte.
+    ///
+    /// On a new connection the time counts from the start of the HTTP/1 session, after the
+    /// TLS handshake, so it also bounds a client that connects and sends nothing; such a
+    /// connection is closed with no response. The 60 second keepalive timeout of a new
+    /// connection still applies, so a value above it does not lengthen that wait. On a reused
+    /// connection the time counts from the first bytes of the request, and the keepalive
+    /// timeout covers the idle wait before them.
+    ///
+    /// Not covered: HTTP/2, the TLS handshake, and the h2c preface check, which waits for the
+    /// client before the HTTP/1 session starts.
     ///
     /// Default: `None`, no deadline.
     pub h1_header_read_timeout: Option<Duration>,
@@ -396,6 +404,7 @@ where
             );
             session.set_h1_header_count_limit(h1_header_count_limit);
             session.set_h1_header_read_timeout(h1_header_read_timeout);
+            session.set_h1_header_read_timeout_covers_wait(true);
 
             let mut result = self.process_new_http(session, shutdown).await;
             while let Some((stream, persistent_settings)) = result.map(|r| r.consume()) {
@@ -421,7 +430,82 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::Response;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio_test::io::Builder;
+
+    struct Hello;
+
+    #[async_trait]
+    impl http_app::ServeHttp for Hello {
+        async fn response(&self, _session: &mut ServerSession) -> Response<Vec<u8>> {
+            Response::builder()
+                .header("Content-Length", "2")
+                .body(b"hi".to_vec())
+                .unwrap()
+        }
+    }
+
+    fn app_with_header_read_timeout(timeout: Duration) -> Arc<http_app::HttpServer<Hello>> {
+        let mut app = http_app::HttpServer::new_app(Hello);
+        app.server_options = Some(HttpServerOptions {
+            h1_header_read_timeout: Some(timeout),
+            ..Default::default()
+        });
+        Arc::new(app)
+    }
+
+    async fn send_hello(client: &mut DuplexStream) {
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: pingora.org\r\n\r\n")
+            .await
+            .unwrap();
+    }
+
+    async fn read_hello(client: &mut DuplexStream) {
+        let mut response = Vec::new();
+        while !response.ends_with(b"hi") {
+            let mut chunk = [0; 1024];
+            let n = client.read(&mut chunk).await.unwrap();
+            assert_ne!(n, 0, "connection closed before the response ended");
+            response.extend_from_slice(&chunk[..n]);
+        }
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+    }
+
+    #[tokio::test]
+    async fn h1_header_read_timeout_closes_a_silent_new_connection() {
+        let app = app_with_header_read_timeout(Duration::from_millis(200));
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let start = std::time::Instant::now();
+        // well before the 60s keepalive timeout of a new connection
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            app.process_new(Box::new(server), &shutdown),
+        )
+        .await
+        .expect("a silent client kept its connection");
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert_eq!(client.read(&mut [0; 16]).await.unwrap(), 0);
+    }
+
+    // Guards against the deadline covering the wait on a reused connection too.
+    #[tokio::test]
+    async fn h1_header_read_timeout_leaves_out_keepalive_idle_time() {
+        let app = app_with_header_read_timeout(Duration::from_millis(200));
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        // buffered before the server starts, so the first request cannot miss the deadline
+        send_hello(&mut client).await;
+        let serve = tokio::spawn(async move { app.process_new(Box::new(server), &shutdown).await });
+        read_hello(&mut client).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        send_hello(&mut client).await;
+        read_hello(&mut client).await;
+        drop(client);
+        serve.await.unwrap();
+    }
 
     #[test]
     fn http_server_options_preserve_default_header_limit() {
