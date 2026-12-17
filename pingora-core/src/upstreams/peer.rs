@@ -380,6 +380,7 @@ impl Peer for BasicPeer {
         let mut hasher = AHasher::default();
         self._address.hash(&mut hasher);
         // fixed on the TLS stream when the connection is made
+        self.options.sigalgs.hash(&mut hasher);
         self.options.tls_write_coalescing.hash(&mut hasher);
         hasher.finish()
     }
@@ -565,6 +566,10 @@ pub struct PeerOptions {
     /// The list of curves the tls connection should advertise
     /// if `None`, the default curves will be used
     pub curves: Option<Cow<'static, str>>,
+    /// Colon-separated TLS signature algorithms for OpenSSL and BoringSSL.
+    /// This replaces the connector's default list for this peer. Supported
+    /// names depend on the TLS library and version. Other backends ignore it.
+    pub sigalgs: Option<Cow<'static, str>>,
     /// see ssl_use_second_key_share
     pub second_keyshare: bool,
     /// whether to enable TCP fast open
@@ -676,6 +681,7 @@ impl PeerOptions {
             http_upstream_request_policy: HttpUpstreamRequestPolicy::default(),
             extra_proxy_headers: BTreeMap::new(),
             curves: None,
+            sigalgs: None,
             second_keyshare: true, // default true and noop when not using PQ curves
             tcp_fast_open: false,
             tls_write_coalescing: false,
@@ -895,6 +901,7 @@ impl Hash for HttpPeer {
         // time and may be revisited alongside other h2 settings that could be dynamically
         // adjusted over the lifetime of a connection.
         self.options.curves.hash(state);
+        self.options.sigalgs.hash(state);
         self.options.second_keyshare.hash(state);
         // fixed on the TLS stream when the connection is made
         self.options.tls_write_coalescing.hash(state);
@@ -1027,6 +1034,18 @@ mod tests {
         assert!(!policy.strip_connection_nominated);
         assert!(!policy.reject_malformed_connection_nominations);
         assert_eq!(policy.h1_upgrade, H1UpgradePolicy::Preserve);
+    }
+
+    #[test]
+    fn peers_with_different_sigalgs_do_not_share_connections() {
+        let mut http = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
+        let mut basic = BasicPeer::new("127.0.0.1:443");
+        basic.sni = http.sni.clone();
+        let defaults = (http.reuse_hash(), basic.reuse_hash());
+        http.options.sigalgs = Some("ed25519".into());
+        basic.options.sigalgs = http.options.sigalgs.clone();
+        assert_ne!(http.reuse_hash(), defaults.0);
+        assert_ne!(basic.reuse_hash(), defaults.1);
     }
 
     /// A connection keeps the write coalescing it was made with, so a peer that changes the
