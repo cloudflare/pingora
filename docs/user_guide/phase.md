@@ -14,7 +14,7 @@ The pingora-proxy HTTP proxy framework supports highly programmable proxy behavi
 6. Once the entire request/response finishes, the life of the request is ended. All resources are released. The downstream connections and the upstream connections are recycled to be reused if applicable.
 
 ## Pingora-proxy phases and filters
-Pingora-proxy allows users to insert arbitrary logic into the life of a request.
+The diagram shows the upstream path. A request served from cache skips upstream selection, as described under [Cache filters](#cache-filters).
 ```mermaid
  graph TD;
     start("new request")-->early_request_filter;
@@ -55,7 +55,6 @@ Pingora-proxy allows users to insert arbitrary logic into the life of a request.
 * Most filters are async functions, which allows other async operations such as IO to be performed within the filters.
 * A per-request `CTX` object can be defined to share states across the filters of the same request. All filters have mutable access to this object.
 * Most filters are optional.
-* The reason both `upstream_response_*_filter()` and `response_*_filter()` exist is for HTTP caching integration reasons (still WIP).
 
 
 ### `early_request_filter()`
@@ -181,4 +180,12 @@ This API may change or be removed until indicated otherwise. Suppressing retry w
 
 ### Cache filters
 
-To be documented
+When `request_filter()` lets a request continue, Pingora calls `request_cache_filter()`. Caching is off by default. To enable it for this request, call `session.cache.enable(...)` in that filter and implement `cache_key_callback()`. Pingora uses the returned key for lookup unless it bypasses lookup, for example when the cache predictor expects an uncacheable response.
+
+To cache multiple representations under one base key, implement `cache_vary_filter()` and derive a variant key from the request header values named by `Vary` in the response metadata. The default returns `None`, so `Vary` alone does not distinguish those representations. For `Vary: *`, return `Uncacheable(reason)` from `response_cache_filter()` because no later request can match.
+
+* **Hit.** When lookup finds a matching entry, `cache_hit_filter()` receives its metadata, body reader, and freshness. The filter can override the freshness or force a miss. For a usable fresh hit, Pingora skips upstream selection and sends the cached response through `response_filter()` and, for body chunks, `response_body_filter()`.
+* **Miss.** When lookup finds no entry and the request proceeds as a cache miss, Pingora calls `cache_miss()` before contacting upstream. If another request holds the cache lock, Pingora can wait and retry lookup. When `proxy_upstream_filter()` allows forwarding, the request follows the upstream path shown above.
+* **Admission.** On a miss with caching still enabled, Pingora passes the final upstream response header through `upstream_response_filter()` and then `response_cache_filter()`. Return `Uncacheable(reason)` (the default decision) to skip storage, or `Cacheable(meta)` to supply metadata for the fill. The same response filter runs when the predictor bypassed lookup. A cacheable response can make the key eligible for future requests. A size limit or storage error can still prevent a fill.
+
+See the [`ProxyHttp` trait](../../pingora-proxy/src/proxy_trait.rs) for callback signatures and the [cache implementation](../../pingora-proxy/src/proxy_cache.rs) for stale responses, revalidation, and bypass handling.
