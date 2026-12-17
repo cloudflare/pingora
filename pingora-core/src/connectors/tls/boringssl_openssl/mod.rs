@@ -23,8 +23,8 @@ use crate::protocols::tls::SslStream;
 use crate::protocols::IO;
 use crate::tls::ext::{
     add_host, clear_error_stack, ssl_add_chain_cert, ssl_set_groups_list,
-    ssl_set_renegotiate_mode_freely, ssl_set_verify_cert_store, ssl_use_certificate,
-    ssl_use_private_key, ssl_use_second_key_share,
+    ssl_set_renegotiate_mode_freely, ssl_set_sigalgs_list, ssl_set_verify_cert_store,
+    ssl_use_certificate, ssl_use_private_key, ssl_use_second_key_share,
 };
 use crate::tls::ssl::{
     SslConnector, SslConnectorBuilder, SslFiletype, SslMethod, SslVerifyMode, SslVersion,
@@ -289,6 +289,11 @@ where
 
     if let Some(curve) = peer.get_peer_options().and_then(|o| o.curves.as_deref()) {
         ssl_set_groups_list(&mut ssl_conf, curve).or_err(InternalError, "invalid curves")?;
+    }
+
+    if let Some(sigalgs) = peer.get_peer_options().and_then(|o| o.sigalgs.as_deref()) {
+        ssl_set_sigalgs_list(&mut ssl_conf, sigalgs)
+            .or_err(InternalError, "invalid signature algorithms")?;
     }
 
     // second_keyshare is default true
@@ -820,9 +825,11 @@ mod tests {
         }
     }
 
-    /// Connects to `peer` with the default connector, with a local TLS server on the other end
-    /// of a duplex, and returns the client's stream.
-    async fn connect_locally(peer: &HttpPeer) -> SslStream<DuplexStream> {
+    /// Connects to a local TLS server with an ECDSA certificate over a duplex.
+    async fn connect_locally(
+        peer: &HttpPeer,
+        connector: &Connector,
+    ) -> Result<SslStream<DuplexStream>> {
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
         let dir = env!("CARGO_MANIFEST_DIR");
         acceptor
@@ -833,23 +840,53 @@ mod tests {
             .unwrap();
         let acceptor = acceptor.build();
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(async move { accept(&acceptor, server_io).await.unwrap() });
+        let (client, server) = tokio::join!(
+            connect(client_io, peer, None, &connector.ctx),
+            accept(&acceptor, server_io),
+        );
+        let stream = client?;
+        server?;
+        Ok(stream)
+    }
 
+    #[tokio::test]
+    async fn sigalgs_are_per_connection() {
         let connector = Connector::new(None);
-        let stream = connect(client_io, peer, None, &connector.ctx)
-            .await
-            .unwrap();
-        server.await.unwrap();
-        stream
+        let mut peer = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
+        peer.options.verify_cert = false;
+
+        // An RSA-only list cannot authenticate the ECDSA server.
+        peer.options.sigalgs = Some("rsa_pss_rsae_sha256".into());
+        let err = connect_locally(&peer, &connector).await.unwrap_err();
+        assert_eq!(err.etype(), &TLSHandshakeFailure);
+
+        // The override must not change the shared connector's defaults.
+        peer.options.sigalgs = None;
+        connect_locally(&peer, &connector).await.unwrap();
+        peer.options.sigalgs = Some("ecdsa_secp256r1_sha256".into());
+        connect_locally(&peer, &connector).await.unwrap();
+
+        for invalid in ["unknown_algorithm", "rsa_pss_rsae_sha256\0"] {
+            peer.options.sigalgs = Some(invalid.into());
+            let err = connect_locally(&peer, &connector).await.unwrap_err();
+            assert_eq!(err.etype(), &InternalError);
+        }
     }
 
     #[tokio::test]
     async fn upstream_streams_coalesce_writes_only_when_the_peer_enables_it() {
         let mut peer = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
         peer.options.verify_cert = false;
-        assert!(!connect_locally(&peer).await.write_coalescing());
+        let connector = Connector::new(None);
+        assert!(!connect_locally(&peer, &connector)
+            .await
+            .unwrap()
+            .write_coalescing());
 
         peer.options.tls_write_coalescing = true;
-        assert!(connect_locally(&peer).await.write_coalescing());
+        assert!(connect_locally(&peer, &connector)
+            .await
+            .unwrap()
+            .write_coalescing());
     }
 }

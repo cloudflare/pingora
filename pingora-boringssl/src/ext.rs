@@ -113,6 +113,18 @@ pub fn ssl_set_renegotiate_mode_freely(ssl: &mut SslRef) {
     }
 }
 
+/// Set the signature algorithms for this connection only.
+pub fn ssl_set_sigalgs_list(ssl: &mut SslRef, sigalgs: &str) -> Result<(), ErrorStack> {
+    let sigalgs = CString::new(sigalgs).map_err(|_| ErrorStack::get())?;
+    unsafe {
+        cvt(boring_sys::SSL_set1_sigalgs_list(
+            ssl.as_ptr(),
+            sigalgs.as_ptr(),
+        ))?;
+    }
+    Ok(())
+}
+
 /// Set the curves/groups of `ssl`
 ///
 /// See [set_groups_list](https://www.openssl.org/docs/manmaster/man3/SSL_CTX_set1_curves.html).
