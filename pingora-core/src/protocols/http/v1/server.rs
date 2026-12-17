@@ -105,6 +105,9 @@ pub struct HttpSession {
     update_resp_headers: bool,
     /// timeouts:
     keepalive_timeout: KeepaliveStatus,
+    /// Whether the request allows the connection to be reused, decided when it is read.
+    /// [`Self::set_server_keepalive`] cannot enable keepalive when this is false.
+    client_allows_reuse: bool,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     /// How long to wait to make downstream session reusable, if body needs to be drained.
@@ -191,6 +194,7 @@ impl HttpSession {
             proxy_task_state: ProxyTaskState::default(),
             body_write_buf: BytesMut::new(),
             keepalive_timeout: KeepaliveStatus::Off,
+            client_allows_reuse: true,
             update_resp_headers: true,
             response_written: None,
             request_header: None,
@@ -433,6 +437,7 @@ impl HttpSession {
                         if has_both_te_and_cl {
                             self.set_keepalive(None);
                         }
+                        self.client_allows_reuse = self.keepalive_timeout != KeepaliveStatus::Off;
                         self.validate_request()?;
 
                         return Ok(Some(s));
@@ -1426,13 +1431,18 @@ impl HttpSession {
     /// `None`: disable keepalive, this session cannot be reused.
     /// `Some(0)`: reusing this session is allowed and there is no timeout.
     /// `Some(>0)`: reusing this session is allowed within the given timeout in seconds.
-    /// If the client disallows connection reuse, then `keepalive` will be ignored.
+    /// If the client disallows connection reuse, then `keepalive` will be ignored: the request
+    /// has `Connection: close`, is HTTP/1.0 without `Connection: keep-alive`
+    /// ([RFC 9112 section 9.3]), or has both `Transfer-Encoding` and `Content-Length`
+    /// ([RFC 9112 section 6.1]).
+    ///
+    /// [RFC 9112 section 9.3]: https://www.rfc-editor.org/rfc/rfc9112#section-9.3
+    /// [RFC 9112 section 6.1]: https://www.rfc-editor.org/rfc/rfc9112#section-6.1
     pub fn set_server_keepalive(&mut self, keepalive: Option<u64>) {
-        if let Some(false) = self.is_connection_keepalive() {
-            // connection: close is set
-            self.set_keepalive(None);
-        } else {
+        if self.client_allows_reuse {
             self.set_keepalive(keepalive);
+        } else {
+            self.set_keepalive(None);
         }
     }
 
@@ -2724,6 +2734,54 @@ mod tests_stream {
             http_stream.keepalive_timeout,
             KeepaliveStatus::Timeout(Duration::from_secs(60))
         );
+
+        // HTTP/1.0, not specified
+        let input = b"GET / HTTP/1.0\r\nHost: pingora.org\r\n\r\n";
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        // default is off for 1.0
+        assert_eq!(http_stream.keepalive_timeout, KeepaliveStatus::Off);
+        http_stream.set_server_keepalive(Some(60));
+        // verify no change on override
+        assert_eq!(http_stream.keepalive_timeout, KeepaliveStatus::Off);
+
+        // HTTP/1.0, explicit keep-alive
+        let input = b"GET / HTTP/1.0\r\nHost: pingora.org\r\nConnection: keep-alive\r\n\r\n";
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        assert_eq!(http_stream.keepalive_timeout, KeepaliveStatus::Infinite);
+        http_stream.set_server_keepalive(Some(60));
+        // override respected
+        assert_eq!(
+            http_stream.keepalive_timeout,
+            KeepaliveStatus::Timeout(Duration::from_secs(60))
+        );
+
+        // HTTP/1.0, close
+        let input = b"GET / HTTP/1.0\r\nHost: pingora.org\r\nConnection: close\r\n\r\n";
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        assert_eq!(http_stream.keepalive_timeout, KeepaliveStatus::Off);
+        http_stream.set_server_keepalive(Some(60));
+        // verify no change on override
+        assert_eq!(http_stream.keepalive_timeout, KeepaliveStatus::Off);
+
+        // both Transfer-Encoding and Content-Length: the connection must close (RFC 9112 6.1)
+        let input = b"POST / HTTP/1.1\r\nHost: pingora.org\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        assert_eq!(http_stream.keepalive_timeout, KeepaliveStatus::Off);
+        http_stream.set_server_keepalive(Some(60));
+        // verify no change on override
+        assert_eq!(http_stream.keepalive_timeout, KeepaliveStatus::Off);
+        // re-deriving keepalive from the headers does not reopen it
+        http_stream.respect_keepalive();
+        http_stream.set_server_keepalive(Some(60));
+        assert_eq!(http_stream.keepalive_timeout, KeepaliveStatus::Off);
     }
 
     #[tokio::test]
