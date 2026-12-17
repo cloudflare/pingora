@@ -92,8 +92,18 @@ pub struct HttpServerOptions {
     /// Maximum number of fields accepted in an HTTP/1 request head.
     ///
     /// The default is [`HeaderLimit::Limited`] with a value of 256. This does not replace
-    /// Pingora's byte-size limit for the complete request head.
+    /// the byte-size limit for the complete request head, [`Self::h1_header_size_limit`].
     pub h1_header_count_limit: HeaderLimit,
+
+    /// Maximum size in bytes of an HTTP/1 request head: the request line, the header fields
+    /// and the blank line that ends them. A larger head is rejected before it is processed.
+    ///
+    /// A value replaces the built-in limit, so it can raise the limit as well as lower it.
+    /// `Some(0)` rejects every request. HTTP/2 is not covered: its header list is bounded by
+    /// `H2Options::max_header_list_size`.
+    ///
+    /// Default: `None`, which keeps the built-in limit of 1 MiB - 1.
+    pub h1_header_size_limit: Option<usize>,
 
     /// If set, close a downstream HTTP/2 connection that has been idle
     /// for this duration.
@@ -371,6 +381,9 @@ where
             let h1_header_count_limit = self
                 .server_options()
                 .map_or_else(HeaderLimit::default, |opts| opts.h1_header_count_limit);
+            let h1_header_size_limit = self
+                .server_options()
+                .and_then(|opts| opts.h1_header_size_limit);
             let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
             if *shutdown.borrow() {
                 // stop downstream from reusing if this service is shutting down soon
@@ -384,12 +397,18 @@ where
                     .and_then(|opts| opts.keepalive_request_limit),
             );
             session.set_h1_header_count_limit(h1_header_count_limit);
+            if let Some(limit) = h1_header_size_limit {
+                session.set_h1_header_size_limit(limit);
+            }
 
             let mut result = self.process_new_http(session, shutdown).await;
             while let Some((stream, persistent_settings)) = result.map(|r| r.consume()) {
                 let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
                 // Keepalive reuse creates a fresh session, so reapply listener parser settings.
                 session.set_h1_header_count_limit(h1_header_count_limit);
+                if let Some(limit) = h1_header_size_limit {
+                    session.set_h1_header_size_limit(limit);
+                }
                 if let Some(persistent_settings) = persistent_settings {
                     persistent_settings.apply_to_session(&mut session);
                 }
