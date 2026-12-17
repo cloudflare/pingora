@@ -56,6 +56,7 @@ pub struct LB(Arc<LoadBalancer<RoundRobin>>);
 ```
 
 In order to make the server a proxy, we need to implement the `ProxyHttp` trait for it.
+The [proxy phases diagram](user_guide/phase.md#pingora-proxy-phases-and-filters) shows when the proxy calls the trait methods during a request.
 
 Any object that implements the `ProxyHttp` trait essentially defines how a request is handled in
 the proxy. The only required method in the `ProxyHttp` trait is `upstream_peer()` which returns
