@@ -95,6 +95,14 @@ pub struct HttpServerOptions {
     /// Pingora's byte-size limit for the complete request head.
     pub h1_header_count_limit: HeaderLimit,
 
+    /// How long a whole HTTP/1 request head may take to arrive, counted from its first bytes.
+    /// A client that sends its head slowly is cut off when this runs out, however often it
+    /// sends a byte. The wait for a request on an idle connection is not included: the
+    /// keepalive or read timeout covers it. HTTP/2 and the TLS handshake are not covered.
+    ///
+    /// Default: `None`, no deadline.
+    pub h1_header_read_timeout: Option<Duration>,
+
     /// If set, close a downstream HTTP/2 connection that has been idle
     /// for this duration.
     ///
@@ -371,6 +379,9 @@ where
             let h1_header_count_limit = self
                 .server_options()
                 .map_or_else(HeaderLimit::default, |opts| opts.h1_header_count_limit);
+            let h1_header_read_timeout = self
+                .server_options()
+                .and_then(|opts| opts.h1_header_read_timeout);
             let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
             if *shutdown.borrow() {
                 // stop downstream from reusing if this service is shutting down soon
@@ -384,12 +395,14 @@ where
                     .and_then(|opts| opts.keepalive_request_limit),
             );
             session.set_h1_header_count_limit(h1_header_count_limit);
+            session.set_h1_header_read_timeout(h1_header_read_timeout);
 
             let mut result = self.process_new_http(session, shutdown).await;
             while let Some((stream, persistent_settings)) = result.map(|r| r.consume()) {
                 let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
                 // Keepalive reuse creates a fresh session, so reapply listener parser settings.
                 session.set_h1_header_count_limit(h1_header_count_limit);
+                session.set_h1_header_read_timeout(h1_header_read_timeout);
                 if let Some(persistent_settings) = persistent_settings {
                     persistent_settings.apply_to_session(&mut session);
                 }

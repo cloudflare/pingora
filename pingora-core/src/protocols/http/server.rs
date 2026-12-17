@@ -429,6 +429,15 @@ where
         }
     }
 
+    /// Set how long a whole HTTP/1 request head may take to arrive, from its first bytes.
+    ///
+    /// This is a no-op for non-HTTP/1 sessions.
+    pub fn set_h1_header_read_timeout(&mut self, timeout: Option<Duration>) {
+        if let Self::H1(session) = self {
+            session.set_header_read_timeout(timeout);
+        }
+    }
+
     /// Set user-defined context to carry across requests on the same keepalive connection.
     ///
     /// Only applicable for HTTP/1.x connections; noop for h2, subrequest, and custom sessions.
