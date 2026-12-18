@@ -426,7 +426,11 @@ impl Connector {
             // filter out closed, InUsePool does not have notify closed eviction like the idle pool
             // and it's possible we get an in use connection that is closed and not yet released
             .filter(|c| !c.is_closed())
-            .or_else(|| self.idle_pool.get(&reuse_hash));
+            // the idle pool only evicts a closed connection once its watcher task has run, so
+            // drop any closed one taken here and try the next
+            .or_else(|| {
+                std::iter::from_fn(|| self.idle_pool.get(&reuse_hash)).find(|c| !c.is_closed())
+            });
         if let Some(conn) = maybe_conn {
             #[cfg(unix)]
             if !peer.matches_fd(conn.id()) {
@@ -1015,6 +1019,69 @@ mod tests {
 
         assert!(connector
             .reused_http_session(&mismatch_peer)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_h2_reuse_skips_closed_idle_connection() {
+        use crate::protocols::l4::socket::SocketAddr;
+        use crate::upstreams::peer::Peer;
+        use std::fmt::{Display, Formatter, Result as FmtResult};
+        use std::os::unix::prelude::AsRawFd;
+
+        #[derive(Clone)]
+        struct AnyFdPeer(SocketAddr);
+
+        impl Display for AnyFdPeer {
+            fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+                write!(f, "{:?}", self.0)
+            }
+        }
+
+        impl Peer for AnyFdPeer {
+            fn address(&self) -> &SocketAddr {
+                &self.0
+            }
+
+            fn tls(&self) -> bool {
+                false
+            }
+
+            fn sni(&self) -> &str {
+                ""
+            }
+
+            fn reuse_hash(&self) -> u64 {
+                1
+            }
+
+            fn matches_fd<V: AsRawFd>(&self, _fd: V) -> bool {
+                true
+            }
+        }
+
+        let connector = Connector::new(None);
+        let peer = AnyFdPeer("127.0.0.1:80".parse().unwrap());
+        let mut kept = Vec::new();
+        for (id, closed) in [(1, true), (2, false), (3, true)] {
+            let (client_io, server_io) = tokio::io::duplex(65536);
+            let (send_req, connection) = h2::client::handshake(client_io).await.unwrap();
+            let (closed_tx, closed_rx) = watch::channel(closed);
+            let ping_timeout = Arc::new(AtomicBool::new(false));
+            let conn =
+                ConnectionRef::new(send_req, closed_rx, ping_timeout, id, 1, Digest::default());
+            let meta = pingora_pool::ConnectionMeta { key: 1, id };
+            connector.idle_pool.put(&meta, conn);
+            kept.push((server_io, connection, closed_tx));
+        }
+
+        let stream = connector.reused_http_session(&peer).await.unwrap().unwrap();
+        assert_eq!(stream.conn.id(), 2);
+        assert!(connector
+            .reused_http_session(&peer)
             .await
             .unwrap()
             .is_none());
