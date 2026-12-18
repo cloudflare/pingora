@@ -682,19 +682,6 @@ impl HttpSession {
 
     /// Write response body to the client. See [Self::write_response_header] for how to use `end`.
     pub async fn write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
-        match self.write_timeout {
-            Some(t) => match timeout(t, self.do_write_body(data, end)).await {
-                Ok(res) => res,
-                Err(_) => Error::e_explain(
-                    ErrorType::WriteTimedout,
-                    format!("writing body, timeout: {t:?}"),
-                ),
-            },
-            None => self.do_write_body(data, end).await,
-        }
-    }
-
-    async fn do_write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
         if self.ended {
             // NOTE: in h1, we also track to see if content-length matches the data
             // We have not tracked that in h2
@@ -704,13 +691,29 @@ impl HttpSession {
         let Some(writer) = self.send_response_body.as_mut() else {
             return Err(Error::explain(
                 ErrorType::H2Error,
-                "try to send body before header is sent",
+                "no h2 response body writer available",
             ));
         };
         let data_len = data.len();
-        super::write_body(writer, data, end, self.write_timeout)
-            .await
-            .map_err(|e| e.into_down())?;
+        // One deadline for the whole write, not a fresh timer for each window.
+        let write = super::write_body(writer, data, end, None);
+        match self.write_timeout {
+            Some(t) => match timeout(t, write).await {
+                Ok(result) => result,
+                Err(_) => {
+                    // A prefix may already be on the wire. Never finish it as a
+                    // successful response or wait for more capacity on this stream.
+                    writer.send_reset(h2::Reason::CANCEL);
+                    self.send_response_body = None;
+                    Error::e_explain(
+                        ErrorType::WriteTimedout,
+                        format!("writing body, timeout: {t:?}"),
+                    )
+                }
+            },
+            None => write.await,
+        }
+        .map_err(|e| e.into_down())?;
         self.body_sent += data_len;
         self.ended = self.ended || end;
         Ok(())
@@ -725,7 +728,7 @@ impl HttpSession {
         let Some(writer) = self.send_response_body.as_mut() else {
             return Err(Error::explain(
                 ErrorType::H2Error,
-                "try to send trailers before header is sent",
+                "no h2 response writer available for trailers",
             ));
         };
         writer.send_trailers(trailers).or_err(

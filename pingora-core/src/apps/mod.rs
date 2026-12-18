@@ -100,6 +100,15 @@ pub struct HttpServerOptions {
     ///
     /// Default: `None`
     pub h2_idle_timeout: Option<Duration>,
+
+    /// Limit each downstream HTTP/2 response body write, including all waits
+    /// for flow-control capacity within that call. A timeout resets the stream.
+    ///
+    /// Defaults to `None` (no limit). `Some(Duration::ZERO)` sets a zero-duration
+    /// deadline rather than disabling the limit. Use
+    /// [`ServerSession::set_write_timeout`] to override or clear the limit for one
+    /// request.
+    pub h2_write_timeout: Option<Duration>,
 }
 
 /// Settings persisted across HTTP/1.x keepalive requests on the same downstream connection.
@@ -342,12 +351,14 @@ where
             let app = self.clone();
             let shutdown_for_session = shutdown.clone();
             let h2_idle_timeout = self.server_options().and_then(|o| o.h2_idle_timeout);
+            let h2_write_timeout = self.server_options().and_then(|o| o.h2_write_timeout);
             server::accept_downstream_sessions(
                 h2_conn,
                 digest,
                 shutdown.clone(),
                 h2_idle_timeout,
-                |h2_stream, guard| {
+                |mut h2_stream, guard| {
+                    h2_stream.set_write_timeout(h2_write_timeout);
                     let app = app.clone();
                     let shutdown = shutdown_for_session.clone();
                     pingora_runtime::current_handle().spawn(async move {
@@ -463,5 +474,179 @@ mod tests {
         assert!(session2.take_connection_user_context().is_none());
         // Keepalive should still work
         assert_eq!(session2.get_keepalive(), Some(30));
+    }
+
+    mod h2_write_timeout {
+        use super::*;
+        use crate::protocols::http::HttpTask;
+        use bytes::Bytes;
+        use tokio::sync::{mpsc, oneshot, watch};
+        use tokio::time::timeout;
+
+        const LIMIT: Duration = Duration::from_millis(150);
+        const IDLE: Duration = Duration::from_millis(100);
+
+        struct App {
+            options: HttpServerOptions,
+            sessions: mpsc::Sender<(ServerSession, oneshot::Sender<()>)>,
+        }
+
+        #[async_trait]
+        impl HttpServerApp for App {
+            fn server_options(&self) -> Option<&HttpServerOptions> {
+                Some(&self.options)
+            }
+
+            async fn process_new_http(
+                self: &Arc<Self>,
+                session: ServerSession,
+                _: &ShutdownWatch,
+            ) -> Option<ReusedHttpStream> {
+                // Hold the accept loop's StreamGuard until the test finishes the request.
+                let (done, wait) = oneshot::channel();
+                self.sessions.send((session, done)).await.unwrap();
+                wait.await.unwrap();
+                None
+            }
+        }
+
+        async fn exercise(
+            default: Option<Duration>,
+            request: Option<Option<Duration>>,
+            stall: bool,
+        ) {
+            timeout(Duration::from_secs(5), run(default, request, stall))
+                .await
+                .unwrap();
+        }
+
+        async fn run(default: Option<Duration>, request: Option<Option<Duration>>, stall: bool) {
+            let (client, server) = tokio::io::duplex(128 * 1024);
+            let (_shutdown, rx) = watch::channel(false);
+            let (sessions, mut accepted) = mpsc::channel(1);
+            let app = Arc::new(App {
+                options: HttpServerOptions {
+                    h2c: true,
+                    h2_idle_timeout: Some(IDLE),
+                    h2_write_timeout: default,
+                    ..Default::default()
+                },
+                sessions,
+            });
+            let mut server =
+                tokio::spawn(async move { app.process_new(Box::new(server), &rx).await });
+            let (mut sender, mut conn) = h2::client::handshake(client).await.unwrap();
+            let req = http::Request::get("http://example.com/").body(()).unwrap();
+            let (response, _) = sender.send_request(req, true).unwrap();
+            let (mut session, done) = tokio::select! {
+                result = &mut conn => panic!("early close: {result:?}"),
+                accepted = accepted.recv() => accepted.unwrap(),
+            };
+            assert!(session.as_http2().is_some());
+            assert!(session.is_body_empty());
+            assert_eq!(session.get_write_timeout(), default);
+            if let Some(value) = request {
+                session.set_write_timeout(value);
+            }
+            let limit = request.unwrap_or(default);
+            assert_eq!(session.get_write_timeout(), limit);
+            let header = pingora_http::ResponseHeader::build(200, None).unwrap();
+            session
+                .write_response_header(Box::new(header))
+                .await
+                .unwrap();
+            let data = Bytes::from(vec![42; 256 * 1024]);
+
+            // Leave the client driver unpolled after END_STREAM until the write times out
+            // or we explicitly resume it. Only the initial window can be sent.
+            if stall && limit.is_some() {
+                let err = timeout(Duration::from_secs(1), async {
+                    if request.is_some() {
+                        session
+                            .response_duplex_vec(vec![HttpTask::Body(Some(data), true)])
+                            .await
+                            .map(|_| ())
+                    } else {
+                        session.write_response_body(data, true).await
+                    }
+                })
+                .await
+                .unwrap()
+                .unwrap_err();
+                assert_eq!(err.etype(), &crate::ErrorType::WriteTimedout);
+                assert!(!session.is_response_complete());
+                session.set_write_timeout(None);
+                assert!(session
+                    .write_response_body(Bytes::from_static(b"x"), true)
+                    .await
+                    .is_err());
+                session.finish_body().await.unwrap();
+                // Observe the reset while the session is still alive.
+                tokio::spawn(conn);
+                let mut body = response.await.unwrap().into_body();
+                loop {
+                    if let Err(e) = body.data().await.unwrap() {
+                        assert_eq!(e.reason(), Some(h2::Reason::CANCEL));
+                        break;
+                    }
+                }
+            } else {
+                let write = session.write_response_body(data.clone(), true);
+                tokio::pin!(write);
+                if stall {
+                    assert!(timeout(LIMIT * 3, &mut write).await.is_err());
+                    assert!(!server.is_finished());
+                }
+                tokio::spawn(conn);
+                let read = async {
+                    let mut body = response.await.unwrap().into_body();
+                    let mut received = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let chunk = chunk.unwrap();
+                        received.extend_from_slice(&chunk);
+                        body.flow_control().release_capacity(chunk.len()).unwrap();
+                    }
+                    assert_eq!(received, data);
+                };
+                let (result, ()) = tokio::join!(write, read);
+                result.unwrap();
+            }
+
+            drop(session);
+            assert!(!server.is_finished());
+            done.send(()).unwrap();
+            // Keep the peer open. Only the idle timer should close the connection.
+            assert!(timeout(IDLE / 2, &mut server).await.is_err());
+            timeout(Duration::from_secs(1), server)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(sender);
+        }
+
+        #[tokio::test]
+        async fn stalled_writer() {
+            exercise(Some(LIMIT), None, true).await;
+        }
+
+        #[tokio::test]
+        async fn healthy_reader() {
+            exercise(Some(LIMIT), None, false).await;
+        }
+
+        #[tokio::test]
+        async fn shorter_request_timeout() {
+            exercise(Some(Duration::from_secs(10)), Some(Some(LIMIT)), true).await;
+        }
+
+        #[tokio::test]
+        async fn cleared_request_timeout() {
+            exercise(Some(LIMIT), Some(None), true).await;
+        }
+
+        #[tokio::test]
+        async fn unset_by_default() {
+            exercise(None, None, true).await;
+        }
     }
 }
