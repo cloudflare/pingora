@@ -22,7 +22,7 @@ use pingora_error::{
 };
 use pingora_rustls::{
     load_ca_file_into_store, load_certs_and_key_files, load_platform_certs_incl_env_into_store,
-    version, CertificateDer, CertificateError, ClientConfig as RusTlsClientConfig,
+    version, CertificateDer, CertificateError, ClientConfig as RusTlsClientConfig, CryptoProvider,
     DigitallySignedStruct, KeyLogFile, PrivateKeyDer, RootCertStore, RusTlsError, ServerName,
     SignatureScheme, TlsConnector as RusTlsConnector, UnixTime, WebPkiServerVerifier,
 };
@@ -92,9 +92,11 @@ impl TlsConnector {
         };
 
         // TODO: WebPkiServerVerifier for CRL/OCSP validation
-        let builder =
-            RusTlsClientConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13])
-                .with_root_certificates(ca_certs.clone());
+        let provider = CryptoProvider::get_default().expect("crypto provider installed above");
+        let builder = RusTlsClientConfig::builder_with_provider(Arc::clone(provider))
+            .with_protocol_versions(&[&version::TLS12, &version::TLS13])
+            .or_err(InvalidCert, "Failed to configure TLS versions")?
+            .with_root_certificates(ca_certs.clone());
 
         let mut config = match certs_key {
             Some((certs, key)) => {
@@ -160,6 +162,13 @@ where
     // Determine effective CA store for this connection
     let effective_ca_store = peer_ca_store.as_ref().unwrap_or(&tls_ctx.ca_certs);
 
+    let peer_builder = || {
+        RusTlsClientConfig::builder_with_provider(Arc::clone(config.crypto_provider()))
+            .with_protocol_versions(&[&version::TLS12, &version::TLS13])
+            .map(|builder| builder.with_root_certificates(Arc::clone(effective_ca_store)))
+            .or_err(InvalidCert, "Failed to configure TLS versions")
+    };
+
     let key_pair = peer.get_client_cert_key();
     let mut updated_config_opt: Option<RusTlsClientConfig> = match key_pair {
         None => None,
@@ -182,11 +191,7 @@ where
             let private_key: PrivateKeyDer =
                 key_arc.key().as_slice().to_owned().try_into().unwrap();
 
-            let builder = RusTlsClientConfig::builder_with_protocol_versions(&[
-                &version::TLS12,
-                &version::TLS13,
-            ])
-            .with_root_certificates(Arc::clone(effective_ca_store));
+            let builder = peer_builder()?;
             debug!("added root ca certificates");
 
             let mut updated_config = builder.with_client_auth_cert(certs, private_key).or_err(
@@ -201,10 +206,7 @@ where
 
     // Ensure config is updated if per-peer CA is set but no client cert
     if peer_ca_store.is_some() && updated_config_opt.is_none() {
-        let mut updated_config =
-            RusTlsClientConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13])
-                .with_root_certificates(Arc::clone(effective_ca_store))
-                .with_no_client_auth();
+        let mut updated_config = peer_builder()?.with_no_client_auth();
 
         updated_config.key_log = Arc::clone(&config.key_log);
         updated_config_opt = Some(updated_config);
@@ -223,7 +225,21 @@ where
 
     let mut domain = peer.sni().to_string();
 
-    if let Some(updated_config) = updated_config_opt.as_mut() {
+    let verifier = peer
+        .get_peer_options()
+        .and_then(|options| options.server_cert_verifier.as_ref());
+    if let Some(verifier) = verifier {
+        let updated_config =
+            updated_config_opt.get_or_insert_with(|| RusTlsClientConfig::clone(config));
+        if peer.sni().is_empty() {
+            updated_config.enable_sni = false;
+        } else if let Some(sni) = replace_leftmost_underscore(peer.sni()) {
+            domain = sni;
+        }
+        updated_config
+            .dangerous()
+            .set_certificate_verifier(Arc::clone(verifier));
+    } else if let Some(updated_config) = updated_config_opt.as_mut() {
         let verification_mode = if peer.sni().is_empty() {
             updated_config.enable_sni = false;
             /* NOTE: technically we can still verify who signs the cert but turn it off to be
@@ -245,9 +261,12 @@ where
 
         // Builds the custom_verifier when verification_mode is set.
         if let Some(mode) = verification_mode {
-            let delegate = WebPkiServerVerifier::builder(Arc::clone(effective_ca_store))
-                .build()
-                .or_err(InvalidCert, "Failed to build WebPkiServerVerifier")?;
+            let delegate = WebPkiServerVerifier::builder_with_provider(
+                Arc::clone(effective_ca_store),
+                Arc::clone(config.crypto_provider()),
+            )
+            .build()
+            .or_err(InvalidCert, "Failed to build WebPkiServerVerifier")?;
 
             let custom_verifier = Arc::new(CustomServerCertVerifier::new(delegate, mode));
 
@@ -262,7 +281,7 @@ where
 
     // Patch config for dangerous verifier if needed, but only in test builds.
     #[cfg(test)]
-    if !peer.verify_cert() || !peer.verify_hostname() {
+    if verifier.is_none() && (!peer.verify_cert() || !peer.verify_hostname()) {
         use crate::connectors::http::rustls_no_verify::apply_no_verify;
         if let Some(cfg) = updated_config_opt.as_mut() {
             apply_no_verify(cfg);
@@ -382,5 +401,219 @@ impl RusTlsServerCertVerifier for CustomServerCertVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.delegate.supported_verify_schemes()
+    }
+}
+
+#[cfg(test)]
+mod server_cert_verifier {
+    use super::*;
+    use crate::protocols::l4::socket::SocketAddr;
+    use crate::upstreams::peer::{BasicPeer, PeerOptions};
+    use crate::utils::tls::WrappedX509;
+    use pingora_rustls::{load_pem_file_ca, ServerConfig, TlsAcceptor};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CA: &str = "tests/certs/verify-ca.crt";
+
+    // BasicPeer normally sets ALPN, which would already force a per-peer config.
+    #[derive(Clone)]
+    struct NoAlpn(BasicPeer);
+
+    impl std::fmt::Display for NoAlpn {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    impl Peer for NoAlpn {
+        fn address(&self) -> &SocketAddr {
+            self.0.address()
+        }
+
+        fn tls(&self) -> bool {
+            true
+        }
+
+        fn sni(&self) -> &str {
+            self.0.sni()
+        }
+
+        fn reuse_hash(&self) -> u64 {
+            self.0.reuse_hash()
+        }
+
+        fn get_peer_options(&self) -> Option<&PeerOptions> {
+            Some(&self.0.options)
+        }
+
+        fn get_alpn(&self) -> Option<&ALPN> {
+            None
+        }
+    }
+
+    #[derive(Debug)]
+    struct Verifier {
+        calls: AtomicUsize,
+        reject: bool,
+        delegate: Arc<WebPkiServerVerifier>,
+    }
+
+    impl Verifier {
+        fn new(ctx: &TlsConnector, reject: bool) -> Arc<Self> {
+            let mut roots = RootCertStore::empty();
+            load_ca_file_into_store(CA, &mut roots).unwrap();
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                reject,
+                delegate: WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    Arc::clone(ctx.config.crypto_provider()),
+                )
+                .build()
+                .unwrap(),
+            })
+        }
+    }
+
+    impl RusTlsServerCertVerifier for Verifier {
+        fn verify_server_cert(
+            &self,
+            leaf: &CertificateDer<'_>,
+            chain: &[CertificateDer<'_>],
+            name: &ServerName<'_>,
+            ocsp: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, RusTlsError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.reject {
+                return Err(RusTlsError::InvalidCertificate(CertificateError::Revoked));
+            }
+            self.delegate
+                .verify_server_cert(leaf, chain, name, ocsp, now)
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, RusTlsError> {
+            self.delegate.verify_tls12_signature(message, cert, dss)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, RusTlsError> {
+            self.delegate.verify_tls13_signature(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.delegate.supported_verify_schemes()
+        }
+    }
+
+    fn peer() -> BasicPeer {
+        let mut peer = BasicPeer::new("127.0.0.1:443");
+        peer.sni = "verify.test".into();
+        peer
+    }
+
+    async fn handshake_with(
+        ctx: &TlsConnector,
+        peer: &(impl Peer + Send + Sync),
+    ) -> Result<Option<Vec<u8>>> {
+        let (certs, key) =
+            load_certs_and_key_files("tests/certs/verify-leaf.crt", "tests/certs/verify-leaf.key")
+                .unwrap()
+                .unwrap();
+        let mut config =
+            ServerConfig::builder_with_provider(Arc::clone(ctx.config.crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let (client, server) =
+            tokio::join!(connect(client, peer, None, ctx), acceptor.accept(server));
+        let _client = client?;
+        let server = server.unwrap();
+        assert_eq!(server.get_ref().1.server_name(), Some(peer.sni()));
+        Ok(server.get_ref().1.alpn_protocol().map(<[u8]>::to_vec))
+    }
+
+    #[tokio::test]
+    async fn accepts_private_ca_without_alpn_and_leaves_shared_config_unchanged() {
+        let ctx = &Connector::new(None).ctx;
+        let mut peer = NoAlpn(peer());
+        let verifier = Verifier::new(ctx, false);
+        peer.0.options.server_cert_verifier = Some(verifier.clone());
+        assert_eq!(handshake_with(ctx, &peer).await.unwrap(), None);
+        assert!(verifier.calls.load(Ordering::Relaxed) > 0);
+
+        peer.0.options.server_cert_verifier = None;
+        assert_eq!(
+            handshake_with(ctx, &peer).await.unwrap_err().etype(),
+            &InvalidCert
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_even_with_verification_disabled() {
+        let ctx = &Connector::new(None).ctx;
+        let mut peer = peer();
+        peer.options.verify_cert = false;
+        peer.options.verify_hostname = false;
+        let verifier = Verifier::new(ctx, true);
+        peer.options.server_cert_verifier = Some(verifier.clone());
+        assert_eq!(
+            handshake_with(ctx, &peer).await.unwrap_err().etype(),
+            &InvalidCert
+        );
+        assert!(verifier.calls.load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn preserves_alpn_with_peer_ca() {
+        let ctx = &Connector::new(None).ctx;
+        let mut peer = peer();
+        let ca = WrappedX509::parse(load_pem_file_ca(&CA.to_owned()).unwrap()).unwrap();
+        peer.options.ca = Some(Arc::from([ca]));
+        peer.options.alpn = ALPN::H2;
+        let verifier = Verifier::new(ctx, false);
+        peer.options.server_cert_verifier = Some(verifier.clone());
+        assert_eq!(
+            handshake_with(ctx, &peer).await.unwrap().as_deref(),
+            Some(&b"h2"[..])
+        );
+        assert!(verifier.calls.load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn default_verification_respects_peer_flags() {
+        let ctx = &Connector::new(None).ctx;
+        let mut peer = peer();
+        assert_eq!(
+            handshake_with(ctx, &peer).await.unwrap_err().etype(),
+            &InvalidCert
+        );
+        peer.options.verify_cert = false;
+        handshake_with(ctx, &peer).await.unwrap();
+
+        let ca = WrappedX509::parse(load_pem_file_ca(&CA.to_owned()).unwrap()).unwrap();
+        peer.options.ca = Some(Arc::from([ca]));
+        peer.options.verify_cert = true;
+        peer.sni = "different.test".into();
+        assert_eq!(
+            handshake_with(ctx, &peer).await.unwrap_err().etype(),
+            &InvalidCert
+        );
+        peer.options.verify_hostname = false;
+        handshake_with(ctx, &peer).await.unwrap();
     }
 }

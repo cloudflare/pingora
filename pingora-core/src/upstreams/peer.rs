@@ -529,6 +529,16 @@ pub struct PeerOptions {
     pub alternative_cn: Option<String>,
     pub alpn: ALPN,
     pub ca: Option<Arc<CaType>>,
+    /// Replaces the default rustls verifier via `dangerous().set_certificate_verifier(...)`.
+    /// The verifier is responsible for certificate chain and server identity verification.
+    /// Neither `verify_cert` nor `verify_hostname` is consulted, even when both are false.
+    ///
+    /// Resumed sessions and pooled connections can skip certificate verification. The verifier
+    /// is not part of the connection reuse key. For different verification policies at the same
+    /// address and SNI, use distinct [`HttpPeer::group_key`] values.
+    #[cfg(feature = "rustls")]
+    #[derivative(Debug = "ignore")]
+    pub server_cert_verifier: Option<Arc<dyn crate::tls::ServerCertVerifier>>,
     pub tcp_keepalive: Option<TcpKeepalive>,
     pub tcp_recv_buf: Option<usize>,
     pub dscp: Option<u8>,
@@ -659,6 +669,8 @@ impl PeerOptions {
             alternative_cn: None,
             alpn: ALPN::H1,
             ca: None,
+            #[cfg(feature = "rustls")]
+            server_cert_verifier: None,
             tcp_keepalive: None,
             tcp_recv_buf: None,
             dscp: None,
