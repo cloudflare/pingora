@@ -104,8 +104,10 @@ pub struct HttpServerOptions {
     /// Limit each downstream HTTP/2 response body write, including all waits
     /// for flow-control capacity within that call. A timeout resets the stream.
     ///
-    /// Defaults to `None` (no limit). Use [`ServerSession::set_write_timeout`]
-    /// to override or clear the limit for one request.
+    /// Defaults to `None` (no limit). `Some(Duration::ZERO)` sets a zero-duration
+    /// deadline rather than disabling the limit. Use
+    /// [`ServerSession::set_write_timeout`] to override or clear the limit for one
+    /// request.
     pub h2_write_timeout: Option<Duration>,
 }
 
