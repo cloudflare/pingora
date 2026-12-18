@@ -531,7 +531,9 @@ pub struct PeerOptions {
     pub ca: Option<Arc<CaType>>,
     /// Replaces the default rustls verifier via `dangerous().set_certificate_verifier(...)`.
     /// The verifier is responsible for certificate chain and server identity verification.
-    /// Neither `verify_cert` nor `verify_hostname` is consulted, even when both are false.
+    /// `verify_cert`, `verify_hostname`, per-peer `ca`, and `alternative_cn` do not
+    /// take effect when this is set, even when `verify_cert` and `verify_hostname`
+    /// are false.
     ///
     /// Resumed sessions and pooled connections can skip certificate verification. The verifier
     /// is not part of the connection reuse key. For different verification policies at the same
