@@ -162,6 +162,14 @@ where
         }
     }
 
+    /// Close idle connections for a [peer reuse hash](Peer::reuse_hash) in the built-in
+    /// HTTP/1 and HTTP/2 pools. Connections in use may be pooled normally on release.
+    /// Custom protocol connectors manage their own pools.
+    pub fn drop_idle(&self, reuse_hash: u64) {
+        self.h1.drop_idle(reuse_hash);
+        self.h2.drop_idle(reuse_hash);
+    }
+
     /// Tell the connector to always send h1 for ALPN for the given peer in the future.
     ///
     /// The preference applies to every peer with the same [`Peer::reuse_hash`]. An

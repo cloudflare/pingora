@@ -339,6 +339,12 @@ impl Connector {
         &self.transport
     }
 
+    /// Close idle HTTP/2 connections stored under this peer reuse hash.
+    /// Connections with active streams may be pooled after their last stream finishes.
+    pub fn drop_idle(&self, reuse_hash: u64) {
+        self.idle_pool.drop_idle(&reuse_hash);
+    }
+
     pub fn idle_pool(&self) -> &Arc<ConnectionPool<ConnectionRef>> {
         &self.idle_pool
     }

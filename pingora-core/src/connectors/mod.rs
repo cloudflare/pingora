@@ -390,6 +390,12 @@ impl TransportConnector {
         self.preferred_http_version.add(peer, 1);
     }
 
+    /// Close idle transport connections stored under this peer reuse hash.
+    /// Connections in use may be pooled normally when released later.
+    pub fn drop_idle(&self, reuse_hash: u64) {
+        self.connection_pool.drop_idle(&reuse_hash);
+    }
+
     /// Return the number of times a pooled connection was found to contain unexpected data
     /// from the server.
     pub fn unexpected_data_connection_count(&self) -> u64 {

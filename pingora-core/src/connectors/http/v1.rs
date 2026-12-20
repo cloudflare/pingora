@@ -78,6 +78,11 @@ impl Connector {
         }
     }
 
+    /// Close idle HTTP/1 connections stored under this peer reuse hash.
+    pub fn drop_idle(&self, reuse_hash: u64) {
+        self.transport.drop_idle(reuse_hash);
+    }
+
     /// Return the number of times a pooled connection was found to contain
     /// unexpected data from the server.
     pub fn unexpected_data_connection_count(&self) -> u64 {
