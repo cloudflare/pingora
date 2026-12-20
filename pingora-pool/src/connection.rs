@@ -53,17 +53,11 @@ impl ConnectionMeta {
 
 struct PoolConnection<S> {
     pub notify_use: oneshot::Sender<bool>,
+    notify_evicted: Arc<Notify>,
     pub connection: S,
 }
 
 impl<S> PoolConnection<S> {
-    pub fn new(notify_use: oneshot::Sender<bool>, connection: S) -> Self {
-        PoolConnection {
-            notify_use,
-            connection,
-        }
-    }
-
     pub fn release(self) -> S {
         // notify the idle watcher to release the connection
         let _ = self.notify_use.send(true);
@@ -273,6 +267,28 @@ impl<S> ConnectionPool<S> {
         self.lru.pop(&meta.id);
     }
 
+    /// Evict connections currently idle under `key`. Checked-out connections and
+    /// connections released under this key after the drain are unaffected.
+    pub fn drop_idle(&self, key: &GroupKey) {
+        let Some((_, node)) = self.pools.remove(key) else {
+            return;
+        };
+
+        // New puts go into a new node. An eviction that already holds a
+        // reference to the old node can still move entries between its stores.
+        let entries = {
+            let _guard = node.hot_queue_remove_lock.lock();
+            let mut entries: Vec<_> = node.connections.lock().drain().collect();
+            entries.extend(std::iter::from_fn(|| node.hot_queue.pop()));
+            entries
+        };
+        for (id, connection) in entries {
+            self.lru.remove_if_current(&id, &connection.notify_evicted);
+            // Signal eviction before the reuse sender drops and wakes the watcher.
+            connection.notify_evicted.notify_one();
+        }
+    }
+
     /// Get a connection from this pool under the same group key
     pub fn get(&self, key: &GroupKey) -> Option<S> {
         let pool_node = self.pools.get(key)?.value().clone();
@@ -310,7 +326,11 @@ impl<S> ConnectionPool<S> {
             self.pop_evicted(meta);
         }
         let (notify_use, watch_use) = oneshot::channel();
-        let connection = PoolConnection::new(notify_use, connection);
+        let connection = PoolConnection {
+            notify_use,
+            notify_evicted: notify_close.clone(),
+            connection,
+        };
         self.insert_pool_connection(meta.key, meta.id, connection);
         (notify_close, watch_use)
     }
@@ -478,6 +498,84 @@ mod tests {
 
     fn pool_contains<S>(pool: &ConnectionPool<S>, key: GroupKey) -> bool {
         pool.pools.contains_key(&key)
+    }
+
+    #[tokio::test]
+    async fn test_drop_idle_for_one_key() {
+        use tokio::io::{duplex, AsyncWriteExt};
+
+        let pool = ConnectionPool::new(HOT_QUEUE_SIZE + 4);
+        let old_key = 10;
+        let new_key = 11;
+
+        let active_meta = ConnectionMeta::new(old_key, 1);
+        let (stream, mut active_peer) = duplex(8);
+        pool.put(&active_meta, stream);
+        let mut active = pool.get(&old_key).unwrap();
+
+        let (stream, mut new_peer) = duplex(8);
+        pool.put(&ConnectionMeta::new(new_key, 2), stream);
+        let mut idle = Vec::new();
+        for id in 0..=HOT_QUEUE_SIZE {
+            let meta = ConnectionMeta::new(old_key, id as ID + 3);
+            let (stream, peer) = duplex(8);
+            let (evicted, used) = pool.put(&meta, stream);
+            idle.push((meta, peer, evicted, used));
+        }
+
+        pool.drop_idle(&old_key);
+        pool.drop_idle(&old_key);
+        assert!(!pool_contains(&pool, old_key));
+        for (meta, mut peer, evicted, used) in idle {
+            assert!(pool.lru.pop(&meta.id).is_none());
+            let (_tx, rx) = watch::channel(false);
+            assert_eq!(
+                pool.idle_timeout(&meta, None, evicted, rx, used)
+                    .now_or_never(),
+                Some(true)
+            );
+            assert!(matches!(peer.read(&mut [0]).now_or_never(), Some(Ok(0))));
+        }
+        active.write_all(b"a").await.unwrap();
+        assert_eq!(active_peer.read_u8().await.unwrap(), b'a');
+        let mut reused = pool.get(&new_key).unwrap();
+        reused.write_all(b"b").await.unwrap();
+        assert_eq!(new_peer.read_u8().await.unwrap(), b'b');
+
+        pool.put(&active_meta, active);
+        assert!(pool.get(&old_key).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_drop_idle_preserves_recycled_id_under_another_key() {
+        let pool = ConnectionPool::new(4);
+        let old = ConnectionMeta::new(10, 1);
+        let new = ConnectionMeta::new(11, 1);
+        let (old_evicted, _) = pool.put(&old, "old");
+        // A closed HTTP/2 connection may still be indexed when its fd is reused.
+        let (new_evicted, _) = pool.put(&new, "new");
+        pool.drop_idle(&old.key);
+
+        assert!(new_evicted.notified().now_or_never().is_none());
+        assert!(old_evicted.notified().now_or_never().is_some());
+        pool.drop_idle(&new.key);
+        assert!(new_evicted.notified().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_drop_idle_wakes_stream_watcher() {
+        let pool = ConnectionPool::new(1);
+        let meta = ConnectionMeta::new(10, 1);
+        let (stream, mut peer) = tokio::io::duplex(8);
+        let stream = Arc::new(AsyncMutex::new(stream));
+        let guard = stream.clone().try_lock_owned().unwrap();
+        let (evicted, used) = pool.put(&meta, stream);
+        let mut watcher = Box::pin(pool.idle_poll(guard, &meta, None, evicted, used));
+        assert!(futures::poll!(&mut watcher).is_pending());
+
+        pool.drop_idle(&meta.key);
+        assert_eq!(watcher.now_or_never(), Some(true));
+        assert!(matches!(peer.read(&mut [0]).now_or_never(), Some(Ok(0))));
     }
 
     #[tokio::test]

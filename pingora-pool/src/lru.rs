@@ -169,6 +169,19 @@ where
         popped
     }
 
+    /// A socket ID can be recycled while a detached pool node is being drained.
+    /// Remove only the registration belonging to the drained connection.
+    pub fn remove_if_current(&self, key: &K, notifier: &Arc<Notify>) {
+        let mut shard = self.shard(key).lock();
+        if shard
+            .peek(key)
+            .is_some_and(|node| Arc::ptr_eq(&node.close_notifier, notifier))
+        {
+            shard.pop(key);
+            self.len.fetch_sub(1, Relaxed);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn drain(&self) {
         self.drain.store(true, Relaxed);

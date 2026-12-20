@@ -15,6 +15,10 @@ Only the connections to the exact same `Peer` can be reused by a request. For co
 * alternative_cn
 * proxy settings
 
+## Close idle connections for a peer
+
+When rotating a client certificate, save the old peer's `reuse_hash()` before replacing it. Once requests use the new peer, call `connector.drop_idle(old_reuse_hash)` on the connector that owns the pool. The built-in HTTP connector closes idle HTTP/1 and HTTP/2 connections for that key. Requests already in progress continue, and their connections can return to the pool when released.
+
 ## Disable pooling
 To disable connection pooling and reuse to a certain `Peer`, just set the `idle_timeout` to 0 seconds to all requests using that `Peer`.
 
