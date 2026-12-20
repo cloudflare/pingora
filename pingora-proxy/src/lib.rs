@@ -284,6 +284,12 @@ where
         }
     }
 
+    /// Close idle connections for a peer reuse hash in the built-in HTTP/1 and HTTP/2 pools.
+    /// Connections in use may return to the pool when released.
+    pub fn drop_idle_upstreams(&self, reuse_hash: u64) {
+        self.client_upstream.drop_idle(reuse_hash);
+    }
+
     /// Return the number of times a pooled upstream connection was found to contain
     /// unexpected data from the server.
     pub fn unexpected_data_connection_count(&self) -> u64 {
