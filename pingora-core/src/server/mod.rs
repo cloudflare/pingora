@@ -1046,7 +1046,10 @@ mod upgrade_tests {
     }
 
     fn upgrade_then_stop() -> RunArgs {
-        let signals = vec![ShutdownSignal::GracefulUpgrade, ShutdownSignal::FastShutdown];
+        let signals = vec![
+            ShutdownSignal::GracefulUpgrade,
+            ShutdownSignal::FastShutdown,
+        ];
         RunArgs {
             shutdown_signal: Box::new(Signals(Mutex::new(signals.into_iter()))),
         }
@@ -1086,6 +1089,15 @@ mod upgrade_tests {
             server.listen_fds().lock().get(&addr.to_string()),
             Some(&listener.as_raw_fd())
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upgrade_without_listeners_still_exits() {
+        let mut server = Server::new_with_opt_and_conf(None, ServerConf::default());
+        server.set_keep_serving_on_upgrade_failure(true);
+        let shutdown = server.main_loop(upgrade_then_stop()).await;
+        assert!(matches!(shutdown, ShutdownType::Graceful));
+        assert!(*server.shutdown_recv.borrow());
     }
 
     #[tokio::test(start_paused = true)]
