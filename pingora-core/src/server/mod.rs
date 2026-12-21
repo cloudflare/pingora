@@ -215,6 +215,9 @@ pub struct Server {
     // TODO: we many want to drop this copy to let sender call closed()
     shutdown_recv: ShutdownWatch,
 
+    #[cfg(unix)]
+    keep_serving_on_upgrade_failure: bool,
+
     /// Tracks the execution phase of the server during upgrades and graceful shutdowns.
     ///
     /// Users can subscribe to the phase with [`Self::watch_execution_phase()`].
@@ -245,18 +248,37 @@ impl Server {
         self.execution_phase_watch.subscribe()
     }
 
+    /// Keep serving if a graceful upgrade fails to transfer the listener sockets.
+    ///
+    /// By default, the server shuts down even if the transfer fails. When enabled,
+    /// a failed transfer returns the server to [`ExecutionPhase::Running`] without
+    /// notifying services to shut down. A custom [`ShutdownSignalWatch`] must be
+    /// able to wait for another signal. An upgrade with no listeners still exits.
+    #[cfg(unix)]
+    pub fn set_keep_serving_on_upgrade_failure(&mut self, enabled: bool) {
+        self.keep_serving_on_upgrade_failure = enabled;
+    }
+
     #[cfg(unix)]
     async fn main_loop(&self, run_args: RunArgs) -> ShutdownType {
-        // waiting for exit signal
+        loop {
+            self.execution_phase_watch
+                .send(ExecutionPhase::Running)
+                .ok();
 
-        self.execution_phase_watch
-            .send(ExecutionPhase::Running)
-            .ok();
+            let signal = run_args.shutdown_signal.recv().await;
+            if let Some(shutdown) = self.handle_shutdown_signal(signal).await {
+                return shutdown;
+            }
+        }
+    }
 
-        match run_args.shutdown_signal.recv().await {
+    #[cfg(unix)]
+    async fn handle_shutdown_signal(&self, signal: ShutdownSignal) -> Option<ShutdownType> {
+        match signal {
             ShutdownSignal::FastShutdown => {
                 info!("SIGINT received, exiting");
-                ShutdownType::Quick
+                Some(ShutdownType::Quick)
             }
             ShutdownSignal::GracefulTerminate => {
                 // we receive a graceful terminate, all instances are instructed to stop
@@ -277,18 +299,18 @@ impl Server {
                     .send(ExecutionPhase::GracefulTerminate)
                     .ok();
 
-                ShutdownType::Graceful
+                Some(ShutdownType::Graceful)
             }
             ShutdownSignal::GracefulUpgrade => {
                 // TODO: still need to select! on signals in case a fast shutdown is needed
                 // aka: move below to another task and only kick it off here
-                info!("SIGQUIT received, sending socks and gracefully exiting");
+                info!("SIGQUIT received, starting graceful upgrade");
 
                 self.execution_phase_watch
                     .send(ExecutionPhase::GracefulUpgradeTransferringFds)
                     .ok();
 
-                let sent_fds = {
+                let wait_before_shutdown = {
                     let fds = self.listen_fds();
                     let fds = fds.lock();
                     if fds.is_empty() {
@@ -308,12 +330,16 @@ impl Server {
                                 error!("Unable to send listener sockets to new process: {e}");
                                 #[cfg(all(not(debug_assertions), feature = "sentry"))]
                                 sentry::capture_error(&e);
+                                if self.keep_serving_on_upgrade_failure {
+                                    info!("Upgrade failed, continuing to serve");
+                                    return None;
+                                }
                             }
                         }
                         true
                     }
                 };
-                if sent_fds {
+                if wait_before_shutdown {
                     self.execution_phase_watch
                         .send(ExecutionPhase::GracefulUpgradeCloseTimeout)
                         .ok();
@@ -328,11 +354,11 @@ impl Server {
                     Err(e) => {
                         error!("Graceful shutdown broadcast failed: {e}");
                         // switch to fast shutdown
-                        return ShutdownType::Graceful;
+                        return Some(ShutdownType::Graceful);
                     }
                 }
                 info!("Broadcast graceful shutdown complete");
-                ShutdownType::Graceful
+                Some(ShutdownType::Graceful)
             }
         }
     }
@@ -473,6 +499,8 @@ impl Server {
             services: Default::default(),
             shutdown_watch: tx,
             shutdown_recv: rx,
+            #[cfg(unix)]
+            keep_serving_on_upgrade_failure: false,
             execution_phase_watch,
             configuration: Arc::new(conf),
             options: opt,
@@ -522,6 +550,8 @@ impl Server {
             services: Default::default(),
             shutdown_watch: tx,
             shutdown_recv: rx,
+            #[cfg(unix)]
+            keep_serving_on_upgrade_failure: false,
             execution_phase_watch,
             configuration: Arc::new(conf),
             options: opt,
@@ -997,5 +1027,72 @@ mod listen_address_tests {
 
         server.add_service(UnknownService);
         assert_eq!(server.collect_listen_addresses(), None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod upgrade_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::os::fd::AsRawFd;
+
+    struct Signals(Mutex<std::vec::IntoIter<ShutdownSignal>>);
+
+    #[async_trait]
+    impl ShutdownSignalWatch for Signals {
+        async fn recv(&self) -> ShutdownSignal {
+            self.0.lock().next().expect("unexpected signal request")
+        }
+    }
+
+    fn upgrade_then_stop() -> RunArgs {
+        let signals = vec![ShutdownSignal::GracefulUpgrade, ShutdownSignal::FastShutdown];
+        RunArgs {
+            shutdown_signal: Box::new(Signals(Mutex::new(signals.into_iter()))),
+        }
+    }
+
+    fn server_with_listener() -> (Server, TcpListener) {
+        let conf = ServerConf {
+            upgrade_sock: "/proc/self/missing-upgrade.sock".into(),
+            upgrade_sock_connect_accept_max_retries: Some(0),
+            ..Default::default()
+        };
+        let server = Server::new_with_opt_and_conf(None, conf);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        server.listen_fds().lock().add(addr, listener.as_raw_fd());
+        (server, listener)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_upgrade_can_resume_serving() {
+        let (mut server, listener) = server_with_listener();
+        server.set_keep_serving_on_upgrade_failure(true);
+        let mut phases = server.watch_execution_phase();
+
+        let shutdown = server.main_loop(upgrade_then_stop()).await;
+
+        assert!(matches!(shutdown, ShutdownType::Quick));
+        assert!(!*server.shutdown_recv.borrow());
+        assert!(matches!(phases.try_recv(), Ok(ExecutionPhase::Running)));
+        assert!(matches!(
+            phases.try_recv(),
+            Ok(ExecutionPhase::GracefulUpgradeTransferringFds)
+        ));
+        assert!(matches!(phases.try_recv(), Ok(ExecutionPhase::Running)));
+        let addr = listener.local_addr().unwrap();
+        assert_eq!(
+            server.listen_fds().lock().get(&addr.to_string()),
+            Some(&listener.as_raw_fd())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_upgrade_still_shuts_down_by_default() {
+        let (server, _listener) = server_with_listener();
+        let shutdown = server.main_loop(upgrade_then_stop()).await;
+        assert!(matches!(shutdown, ShutdownType::Graceful));
+        assert!(*server.shutdown_recv.borrow());
     }
 }
