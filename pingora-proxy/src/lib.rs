@@ -1168,13 +1168,74 @@ where
     }
 
     pub async fn write_response_tasks(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
+        self.filter_response_tasks(&mut tasks).await?;
+        self.downstream_session.response_duplex_vec(tasks).await
+    }
+
+    async fn filter_response_tasks(&mut self, tasks: &mut [HttpTask]) -> Result<()> {
         let mut seen_upgraded = self.downstream_task_seen_upgraded || self.was_upgraded();
-        for task in tasks.iter_mut() {
+        for task in tasks {
             self.downstream_response_task_filter(task, &mut seen_upgraded)
                 .await?;
         }
         self.downstream_task_seen_upgraded = seen_upgraded;
+        Ok(())
+    }
+
+    // Only direct HTTP upstreams can release an unfinished response when the
+    // downstream task pipe closes. Cache fills and custom exchanges may need
+    // the producer even after the client has received its response.
+    async fn write_http_response_tasks(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
+        self.filter_response_tasks(&mut tasks).await?;
+        // Informational headers can precede the final header in the same batch.
+        for task in &mut tasks {
+            let HttpTask::Header(header, end) = task else {
+                break;
+            };
+            if self.finish_at_h2_headers(header)? {
+                *end = true;
+                // Suppress DATA and trailers batched with the final header.
+                tasks.retain(|t| !matches!(t, HttpTask::Body(..) | HttpTask::Trailer(_)));
+                break;
+            }
+        }
         self.downstream_session.response_duplex_vec(tasks).await
+    }
+
+    fn finish_at_h2_headers(&self, header: &mut ResponseHeader) -> Result<bool> {
+        let Some(h2) = self.downstream_session.as_http2() else {
+            return Ok(false);
+        };
+        let method = &h2.req_header().method;
+        if header.status.is_informational()
+            || (*method == Method::CONNECT && header.status.is_success())
+        {
+            return Ok(false);
+        }
+        if *method != Method::HEAD && !matches!(header.status.as_u16(), 204 | 205 | 304) {
+            return Ok(false);
+        }
+
+        // A request may already have been read while its DATA is still queued
+        // upstream. Cancelling that stream could truncate the upload.
+        if !h2.is_body_empty() || self.cache.enabled() {
+            return Ok(false);
+        }
+        #[cfg(feature = "early_body_buffer")]
+        if self.is_body_buffered() {
+            return Ok(false);
+        }
+
+        // HEAD and 304 can carry the representation length (RFC 9110 §8.6).
+        header.remove_header(&header::TRAILER);
+        match header.status.as_u16() {
+            204 => {
+                header.remove_header(&header::CONTENT_LENGTH);
+            }
+            205 => header.set_content_length(0)?,
+            _ => {}
+        }
+        Ok(true)
     }
 
     /// Mark the upstream headers as modified by caching. This should lead to range filters being

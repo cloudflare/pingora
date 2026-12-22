@@ -163,6 +163,7 @@ where
         // closure (the downstream half finished and dropped rx) from an unexpected one.
         let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
 
+        let watch_delivery = session.downstream_session.as_http2().is_some();
         // start bi-directional streaming
         let ret = tokio::try_join!(
             self.proxy_handle_downstream(
@@ -174,7 +175,13 @@ where
                 &mut downstream_custom_message_reader,
                 pipe_state.clone(),
             ),
-            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, pipe_state),
+            self.proxy_handle_upstream(
+                client_session,
+                tx_upstream,
+                rx_downstream,
+                pipe_state,
+                watch_delivery
+            ),
         );
 
         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
@@ -266,6 +273,7 @@ where
         tx: mpsc::Sender<HttpTask>,
         mut rx: mpsc::Receiver<HttpTask>,
         pipe_state: Arc<AtomicU8>,
+        watch_delivery: bool,
     ) -> Result<bool>
     where
         SV: ProxyHttp<DS> + Send + Sync,
@@ -280,6 +288,14 @@ where
         /* duplex mode, wait for either to complete */
         while !request_done || !response_done {
             tokio::select! {
+                // Once delivery ends, an unread response can stall forever.
+                // Its connection is unsafe to return to the pool.
+                _ = tx.closed(), if watch_delivery && request_done && !response_done && !upgraded => {
+                    if !PipeState::is_downstream_complete(pipe_state.load(Ordering::Acquire)) {
+                        return Error::e_explain(InternalError, "upstream response pipe closed unexpectedly");
+                    }
+                    return Ok(false);
+                }
                 res = client_session.read_response_task(), if !response_done => {
                     match res {
                         Ok(task) => {
@@ -484,7 +500,7 @@ where
             return Ok(None);
         }
 
-        let response_done = session.write_response_tasks(filtered_tasks).await?;
+        let response_done = session.write_http_response_tasks(filtered_tasks).await?;
 
         Ok(Some(response_done))
     }
@@ -1878,6 +1894,7 @@ mod tests {
                 tx_upstream,
                 rx_downstream,
                 pipe_state,
+                false,
             ),
         )
         .await
@@ -1931,8 +1948,13 @@ mod tests {
         let (to_downstream, mut from_upstream) = mpsc::channel(4);
         let (to_upstream, from_downstream) = mpsc::channel(4);
         let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
-        let upstream_half =
-            proxy.proxy_handle_upstream(&mut client, to_downstream, from_downstream, pipe_state);
+        let upstream_half = proxy.proxy_handle_upstream(
+            &mut client,
+            to_downstream,
+            from_downstream,
+            pipe_state,
+            false,
+        );
 
         let driver = async move {
             // The 101 is read before the request's end of body is handled.
@@ -2022,6 +2044,7 @@ mod tests {
             tx_upstream,
             rx_downstream,
             pipe_state,
+            false,
         );
         tokio::pin!(proxy_loop);
 

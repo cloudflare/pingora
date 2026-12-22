@@ -531,7 +531,7 @@ where
             return Ok(None);
         }
 
-        let response_done = session.write_response_tasks(filtered_tasks).await?;
+        let response_done = session.write_http_response_tasks(filtered_tasks).await?;
 
         Ok(Some(response_done))
     }
