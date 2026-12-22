@@ -188,6 +188,64 @@ impl HttpSession {
         }
     }
 
+    /// Write upgraded data while forwarding incoming tunnel bytes to the response pipe.
+    /// The outer result reports read failures, the inner result reports the write.
+    pub async fn write_upgraded_duplex(
+        &mut self,
+        buf: &[u8],
+        tx: &tokio::sync::mpsc::Sender<HttpTask>,
+    ) -> Result<Result<Option<usize>>> {
+        if !self.upgraded || self.is_body_done() {
+            return Ok(self.write_body(buf).await);
+        }
+        let (mut reader, mut writer) = tokio::io::split(&mut self.underlying_stream);
+        let write = async {
+            let op = self.body_writer.write_body(&mut writer, buf);
+            match self.write_timeout {
+                Some(t) => timeout(t, op).await.unwrap_or_else(|_| {
+                    Error::e_explain(WriteTimedout, format!("writing body, timeout: {t:?}"))
+                }),
+                None => op.await,
+            }
+        };
+        tokio::pin!(write);
+        // Keep the same write future across reads. Restarting write_all after
+        // partial progress would duplicate bytes on the wire.
+        let written = loop {
+            let read = async {
+                // Reserve before reading so a completed write can cancel this
+                // branch without losing a response waiting for channel space.
+                let Ok(permit) = tx.reserve().await else {
+                    return Ok(false);
+                };
+                let op = self.body_reader.read_body(&mut reader);
+                let part = match self.read_timeout {
+                    Some(t) => timeout(t, op).await.unwrap_or_else(|_| {
+                        Error::e_explain(ReadTimedout, format!("reading body, timeout: {t:?}"))
+                    }),
+                    None => op.await,
+                }?;
+                let Some(part) = part else {
+                    self.body_reader.release_completed_buf();
+                    return Ok(false);
+                };
+                let data = Bytes::copy_from_slice(self.body_reader.get_body(&part));
+                self.body_recv = self.body_recv.saturating_add(data.len());
+                permit.send(HttpTask::UpgradedBody(Some(data), false));
+                Ok::<_, Box<Error>>(true)
+            };
+            tokio::select! {
+                biased;
+                result = &mut write => break result,
+                progress = read => if !progress? { break write.await; },
+            }
+        };
+        if let Ok(Some(n)) = written {
+            self.bytes_sent += n;
+        }
+        Ok(written)
+    }
+
     fn maybe_force_close_body_reader(&mut self) {
         if self.upgraded && self.received_upgrade_req_body && !self.body_reader.body_done() {
             // request is done, reset the response body to close
