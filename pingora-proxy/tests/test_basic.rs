@@ -269,6 +269,93 @@ async fn test_h2c_to_h2c() {
 }
 
 #[tokio::test]
+async fn test_h2_bodyless_responses() {
+    init_proxy().await;
+    let tcp = TcpStream::connect("127.0.0.1:6146").await.unwrap();
+    let (mut client, connection) = client::handshake(tcp).await.unwrap();
+    tokio::spawn(connection);
+
+    for (method, status, h2_origin, length) in [
+        ("HEAD", 404, true, Some("7")),
+        ("GET", 204, true, None),
+        ("GET", 205, true, Some("0")),
+        ("GET", 304, true, Some("7")),
+        ("GET", 205, false, Some("0")),
+        ("POST", 204, true, None),
+    ] {
+        let upload = method == "POST";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = Request::builder()
+            .method(method)
+            .uri("http://example.test/")
+            .header("x-port", listener.local_addr().unwrap().port())
+            .header("x-h2", h2_origin.to_string())
+            .body(())
+            .unwrap();
+        client = client.ready().await.unwrap();
+        let (response, mut writer) = client.send_request(request, !upload).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            if !h2_origin {
+                read_http1_head(&mut tcp).await;
+                tcp.write_all(b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(tcp.read(&mut [0]).await.unwrap(), 0);
+                let response = response.await.unwrap();
+                assert_eq!(response.status(), status);
+                assert!(response.body().is_end_stream());
+                assert_eq!(response.headers()["content-length"], "0");
+                return;
+            }
+            let mut conn = h2::server::handshake(tcp).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            tokio::spawn(async move { conn.accept().await });
+            let header = Response::builder()
+                .status(status)
+                .header("content-length", "7")
+                .header("trailer", "x-test")
+                .body(())
+                .unwrap();
+            let mut body = respond.send_response(header, false).unwrap();
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.body().is_end_stream(), !upload);
+            let headers = response.headers();
+            assert_eq!(
+                headers.get("content-length").map(|v| v.as_bytes()),
+                length.map(str::as_bytes)
+            );
+            assert!(!response.headers().contains_key("trailer"));
+            if upload {
+                let mut incoming = req.into_body();
+                // The early response must not interrupt the request.
+                writer.send_data("upload".into(), true).unwrap();
+                assert_eq!(incoming.data().await.unwrap().unwrap(), "upload");
+                assert!(incoming.data().await.is_none());
+                body.send_data("ignored".into(), false).unwrap();
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("x-test", http::HeaderValue::from_static("ignored"));
+                body.send_trailers(trailers).unwrap();
+                let mut downstream = response.into_body();
+                while let Some(chunk) = downstream.data().await {
+                    assert!(chunk.unwrap().is_empty());
+                }
+                assert!(downstream.trailers().await.unwrap().is_none());
+            } else {
+                let reset = std::future::poll_fn(|cx| body.poll_reset(cx))
+                    .await
+                    .unwrap();
+                assert_eq!(reset, h2::Reason::CANCEL);
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn test_h2_to_h1_empty_end_stream_writes_one_terminator_and_reuses_origin() {
     init_proxy().await;
 
