@@ -188,14 +188,15 @@ impl HttpSession {
         }
     }
 
-    /// Write upgraded data while forwarding incoming tunnel bytes to the response pipe.
+    /// Write request data while forwarding the response body after its final header.
     /// The outer result reports read failures, the inner result reports the write.
-    pub async fn write_upgraded_duplex(
+    pub async fn write_body_duplex(
         &mut self,
         buf: &[u8],
         tx: &tokio::sync::mpsc::Sender<HttpTask>,
+        response_done: &mut bool,
     ) -> Result<Result<Option<usize>>> {
-        if !self.upgraded || self.is_body_done() {
+        if self.should_read_resp_header() || self.is_body_done() {
             return Ok(self.write_body(buf).await);
         }
         let (mut reader, mut writer) = tokio::io::split(&mut self.underlying_stream);
@@ -225,14 +226,19 @@ impl HttpSession {
                     }),
                     None => op.await,
                 }?;
-                let Some(part) = part else {
-                    self.body_reader.release_completed_buf();
-                    return Ok(false);
-                };
-                let data = Bytes::copy_from_slice(self.body_reader.get_body(&part));
-                self.body_recv = self.body_recv.saturating_add(data.len());
-                permit.send(HttpTask::UpgradedBody(Some(data), false));
-                Ok::<_, Box<Error>>(true)
+                let data = part.map(|part| {
+                    let data = Bytes::copy_from_slice(self.body_reader.get_body(&part));
+                    self.body_recv = self.body_recv.saturating_add(data.len());
+                    data
+                });
+                self.body_reader.release_completed_buf();
+                *response_done = self.body_reader.body_done();
+                permit.send(if self.upgraded {
+                    HttpTask::UpgradedBody(data, *response_done)
+                } else {
+                    HttpTask::Body(data, *response_done)
+                });
+                Ok::<_, Box<Error>>(!*response_done)
             };
             tokio::select! {
                 biased;

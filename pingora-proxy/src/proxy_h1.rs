@@ -357,25 +357,31 @@ where
                     // end must not be taken for the end of the upgraded stream, or the
                     // connection closes right after the 101.
                     let pre_upgrade_end = matches!(body, Some(HttpTask::Body(_, true)));
-                    let body = match body {
-                        Some(HttpTask::UpgradedBody(Some(data), end)) if upgraded && !response_done => {
+                    let mut body = body;
+                    let payload = match &mut body {
+                        Some(HttpTask::UpgradedBody(data, _)) if upgraded && !response_done => {
                             client_session.maybe_upgrade_body_writer();
-                            match client_session.write_upgraded_duplex(&data, &tx).await {
-                                Err(e) => {
-                                    let _ = tx.send(HttpTask::Failed(e.into_up())).await;
-                                    return Ok(false);
-                                }
-                                Ok(Err(e)) => {
-                                    request_done = true;
-                                    upstream_can_reuse = false;
-                                    send_error = Some(e.into_up());
-                                    continue;
-                                }
-                                Ok(Ok(_)) => Some(HttpTask::UpgradedBody(None, end)),
-                            }
+                            data.take()
                         }
-                        other => other,
+                        Some(HttpTask::Body(data, _)) if !upgraded && !response_done
+                            && client_session.get_status().is_some_and(|s| !s.is_informational()) => data.take(),
+                        _ => None,
                     };
+                    if let Some(data) = payload {
+                        match client_session.write_body_duplex(&data, &tx, &mut response_done).await {
+                            Err(e) => {
+                                let _ = tx.send(HttpTask::Failed(e.into_up())).await;
+                                return Ok(false);
+                            }
+                            Ok(Err(e)) => {
+                                request_done = true;
+                                upstream_can_reuse = false;
+                                send_error = Some(e.into_up());
+                                continue;
+                            }
+                            Ok(Ok(_)) => {}
+                        }
+                    }
                     match send_body_to1(client_session, body).await {
                         Ok(send_done) => {
                             request_done = send_done;
@@ -1915,6 +1921,61 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("failed:  "), "{message}");
+    }
+
+    #[tokio::test]
+    async fn response_body_progresses_while_upload_is_blocked() {
+        let (upstream, mut origin) = tokio::io::duplex(4096);
+        let mut client = HttpSessionV1::new(Box::new(upstream));
+        let mut request = RequestHeader::build("POST", b"/", None).unwrap();
+        request.insert_header("content-length", "8192").unwrap();
+        client
+            .write_request_header(Box::new(request))
+            .await
+            .unwrap();
+        read_until_head_end(&mut origin).await;
+        let proxy = HttpProxy::new(
+            AbandonmentSignalProxy::default(),
+            Arc::new(ServerConf::default()),
+        );
+        let (tx, mut responses) = mpsc::channel(1);
+        let (requests, rx) = mpsc::channel(1);
+        let state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let exchange = async {
+            origin
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(matches!(
+                responses.recv().await,
+                Some(HttpTask::Header(_, false))
+            ));
+            let payload = Bytes::from(vec![b'x'; 8192]);
+            requests
+                .send(HttpTask::Body(Some(payload.clone()), true))
+                .await
+                .unwrap();
+            drop(requests.reserve().await.unwrap());
+            origin.write_all(b"ready").await.unwrap();
+            let Some(HttpTask::Body(Some(reply), true)) = responses.recv().await else {
+                panic!("expected a complete response before the upload finishes");
+            };
+            assert_eq!(reply, "ready");
+            let mut received = vec![0; payload.len()];
+            origin.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+        };
+        let (reuse, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                proxy.proxy_handle_upstream(&mut client, tx, rx, state),
+                exchange
+            )
+        })
+        .await
+        .expect("upload and response stalled");
+        assert!(reuse.unwrap());
+        assert_eq!(client.body_bytes_received(), 5);
+        assert_eq!(client.body_bytes_sent(), 8192);
     }
 
     async fn read_until_head_end(stream: &mut tokio::io::DuplexStream) {
