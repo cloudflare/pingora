@@ -277,6 +277,7 @@ pub struct HttpSession {
     // Indicate that whether a END_STREAM is already sent
     // in order to tell whether needs to send one extra FRAME when this response finishes
     ended: bool,
+    suppress_body: bool,
     // How many (application, not wire) request body bytes have been read so far.
     body_read: usize,
     // How many (application, not wire) response body bytes have been sent so far.
@@ -493,6 +494,7 @@ impl HttpSession {
             send_response_body: None,
             response_written: None,
             ended: false,
+            suppress_body: false,
             body_read: 0,
             body_sent: 0,
             retry_buffer: None,
@@ -634,6 +636,8 @@ impl HttpSession {
     /// # the `end` flag
     /// `end` marks the end of this session.
     /// If the `end` flag is set, no more header or body can be sent to the client.
+    /// Bodyless responses end at the headers for empty requests. During an
+    /// upload, discard response content but honor the caller's end flag.
     pub fn write_response_header(
         &mut self,
         mut header: Box<ResponseHeader>,
@@ -667,6 +671,24 @@ impl HttpSession {
         header.remove_header(&HeaderName::from_static("keep-alive"));
         header.remove_header(&HeaderName::from_static("proxy-connection"));
 
+        // A successful CONNECT carries tunnel data even for 204 and 205.
+        let method = &self.request_header.method;
+        let tunnel = *method == http::Method::CONNECT && header.status.is_success();
+        let bodyless = !tunnel
+            && (*method == http::Method::HEAD || matches!(header.status.as_u16(), 204 | 205 | 304));
+        if tunnel || header.status == StatusCode::NO_CONTENT {
+            header.remove_header(&header::CONTENT_LENGTH);
+        }
+        if bodyless {
+            // HEAD and 304 may describe the selected representation (RFC 9110 §8.6).
+            header.remove_header(&header::TRAILER);
+            if header.status == StatusCode::RESET_CONTENT {
+                header.set_content_length(0)?;
+            }
+        }
+        // Keep an in-flight upload coupled to upstream completion. Ending the
+        // response early can cause the client to stop sending the request.
+        let end = end || (bodyless && self.is_body_empty());
         let resp = Response::from_parts(header.as_owned_parts(), ());
 
         let body_writer = self.send_response.send_response(resp, end).or_err(
@@ -674,6 +696,7 @@ impl HttpSession {
             "while writing h2 response to downstream",
         )?;
 
+        self.suppress_body = bodyless;
         self.response_written = Some(header);
         self.send_response_body = Some(body_writer);
         self.ended = self.ended || end;
@@ -695,6 +718,9 @@ impl HttpSession {
     }
 
     async fn do_write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
+        if self.suppress_body {
+            return if end { self.finish() } else { Ok(()) };
+        }
         if self.ended {
             // NOTE: in h1, we also track to see if content-length matches the data
             // We have not tracked that in h2
@@ -718,6 +744,9 @@ impl HttpSession {
 
     /// Write response trailers to the client, this also closes the stream.
     pub fn write_trailers(&mut self, trailers: HeaderMap) -> Result<()> {
+        if self.suppress_body {
+            return self.finish();
+        }
         if self.ended {
             warn!("Tried to write trailers after end of stream, dropping them");
             return Ok(());
@@ -1756,6 +1785,61 @@ mod test {
 
         drop(connection);
         client.await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case(Method::HEAD, 404)]
+    #[case(Method::CONNECT, 204)]
+    #[case(Method::CONNECT, 205)]
+    #[tokio::test]
+    async fn local_response_framing(#[case] method: Method, #[case] status: u16) {
+        let (client, server) = duplex(65536);
+        let (mut h2, connection) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(connection);
+        let tunnel = method == Method::CONNECT;
+        let request = Request::builder()
+            .method(method)
+            .uri(if tunnel {
+                "example.com:443"
+            } else {
+                "https://example.com/"
+            })
+            .body(())
+            .unwrap();
+        let (response, _upload) = h2.send_request(request, !tunnel).unwrap();
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let Some(H2Accept::Session(mut session)) =
+            HttpSession::from_h2_conn(&mut connection, Arc::new(Digest::default()))
+                .await
+                .unwrap()
+        else {
+            panic!("expected a session");
+        };
+        tokio::spawn(async move { connection.accept().await });
+
+        let mut header = ResponseHeader::build(status, None).unwrap();
+        header.set_content_length(7).unwrap();
+        session
+            .write_response_header(Box::new(header), false)
+            .unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.body().is_end_stream(), !tunnel);
+        session
+            .write_body(Bytes::from_static(b"payload"), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers().contains_key(header::CONTENT_LENGTH),
+            !tunnel
+        );
+        let mut body = response.into_body();
+        if tunnel {
+            assert_eq!(body.data().await.unwrap().unwrap(), "payload");
+        } else {
+            assert!(body.data().await.is_none());
+            assert_eq!(session.body_bytes_sent(), 0);
+        }
     }
 
     #[tokio::test]

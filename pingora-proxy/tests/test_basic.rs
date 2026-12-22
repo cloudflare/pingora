@@ -336,6 +336,51 @@ async fn test_h2_bodyless_response_releases_stalled_origin() {
 }
 
 #[tokio::test]
+async fn test_early_204_preserves_upload_and_discards_content() {
+    init_proxy().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp = TcpStream::connect("127.0.0.1:6146").await.unwrap();
+    let (mut client, connection) = client::handshake(tcp).await.unwrap();
+    tokio::spawn(connection);
+    let request = Request::post("http://example.test/")
+        .header("x-port", listener.local_addr().unwrap().port())
+        .header("x-h2", "true")
+        .body(())
+        .unwrap();
+    let (response, mut writer) = client.send_request(request, false).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(tcp).await.unwrap();
+        let (request, mut respond) = conn.accept().await.unwrap().unwrap();
+        tokio::spawn(async move { conn.accept().await });
+        let header = Response::builder().status(204).body(()).unwrap();
+        let mut body = respond.send_response(header, false).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 204);
+        assert!(!response.body().is_end_stream());
+        // The origin can consume the upload even after its early response.
+        writer
+            .send_data(Bytes::from_static(b"upload"), true)
+            .unwrap();
+        let mut incoming = request.into_body();
+        assert_eq!(incoming.data().await.unwrap().unwrap(), "upload");
+        assert!(incoming.data().await.is_none());
+        body.send_data(Bytes::from_static(b"ignored"), false)
+            .unwrap();
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-test", http::HeaderValue::from_static("ignored"));
+        body.send_trailers(trailers).unwrap();
+        let mut downstream = response.into_body();
+        while let Some(chunk) = downstream.data().await {
+            assert!(chunk.unwrap().is_empty());
+        }
+        assert!(downstream.trailers().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn test_h2_to_h1_empty_end_stream_writes_one_terminator_and_reuses_origin() {
     init_proxy().await;
 
