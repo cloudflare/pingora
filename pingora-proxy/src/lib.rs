@@ -1167,30 +1167,31 @@ where
         }
     }
 
-    pub async fn write_response_tasks(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
+    pub async fn write_response_tasks(&mut self, tasks: Vec<HttpTask>) -> Result<bool> {
+        self.write_proxy_tasks(tasks, false).await
+    }
+
+    async fn write_proxy_tasks(
+        &mut self,
+        mut tasks: Vec<HttpTask>,
+        http_upstream: bool,
+    ) -> Result<bool> {
         let mut seen_upgraded = self.downstream_task_seen_upgraded || self.was_upgraded();
         for task in tasks.iter_mut() {
             self.downstream_response_task_filter(task, &mut seen_upgraded)
                 .await?;
         }
         self.downstream_task_seen_upgraded = seen_upgraded;
-        self.downstream_session.response_duplex_vec(tasks).await
-    }
-
-    // Only direct HTTP upstreams can stop on pipe closure. A cache fill or
-    // a queued upload can still need the stream after downstream delivery.
-    async fn write_http_response_tasks(&mut self, tasks: Vec<HttpTask>) -> Result<bool> {
-        let done = self.write_response_tasks(tasks).await?;
+        // A cache fill or queued upload still needs the upstream stream.
+        let allow_early_end = http_upstream && !self.cache.enabled();
         #[cfg(feature = "early_body_buffer")]
-        if self.get_buffered_body().is_some() {
-            return Ok(done);
+        let allow_early_end = allow_early_end && self.get_buffered_body().is_none();
+        if let HttpSession::H2(h2) = self.downstream_session.as_mut() {
+            return h2
+                .response_duplex_vec_with_early_end(tasks, allow_early_end)
+                .await;
         }
-        Ok(done
-            || (!self.cache.enabled()
-                && self
-                    .downstream_session
-                    .as_http2()
-                    .is_some_and(|h2| h2.is_body_empty() && h2.is_response_complete())))
+        self.downstream_session.response_duplex_vec(tasks).await
     }
 
     /// Mark the upstream headers as modified by caching. This should lead to range filters being
