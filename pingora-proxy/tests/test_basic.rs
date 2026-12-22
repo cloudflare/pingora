@@ -269,6 +269,73 @@ async fn test_h2c_to_h2c() {
 }
 
 #[tokio::test]
+async fn test_h2_bodyless_response_releases_stalled_origin() {
+    init_proxy().await;
+    let tcp = TcpStream::connect("127.0.0.1:6146").await.unwrap();
+    let (mut client, connection) = client::handshake(tcp).await.unwrap();
+    tokio::spawn(connection);
+
+    for (method, status, h2_origin, length) in [
+        ("HEAD", 404, true, Some("7")),
+        ("GET", 204, true, None),
+        ("GET", 205, true, Some("0")),
+        ("GET", 304, true, Some("7")),
+        ("GET", 205, false, Some("0")),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = Request::builder()
+            .method(method)
+            .uri("http://example.test/")
+            .header("x-port", listener.local_addr().unwrap().port())
+            .header("x-h2", h2_origin.to_string())
+            .body(())
+            .unwrap();
+        client = client.ready().await.unwrap();
+        let (response, _stream) = client.send_request(request, true).unwrap();
+
+        // Leave the response open until the proxy cancels the stream or closes the socket.
+        let origin = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            if h2_origin {
+                let mut conn = h2::server::handshake(tcp).await.unwrap();
+                let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+                tokio::spawn(async move { conn.accept().await });
+                let header = Response::builder()
+                    .status(status)
+                    .header("content-length", "7")
+                    .header("trailer", "x-test")
+                    .body(())
+                    .unwrap();
+                let mut body = respond.send_response(header, false).unwrap();
+                let reset = std::future::poll_fn(|cx| body.poll_reset(cx))
+                    .await
+                    .unwrap();
+                assert_eq!(reset, h2::Reason::CANCEL);
+            } else {
+                read_http1_head(&mut tcp).await;
+                tcp.write_all(b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(tcp.read(&mut [0]).await.unwrap(), 0);
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (response, ()) = tokio::join!(response, origin);
+            let response = response.unwrap();
+            assert_eq!(response.status(), status);
+            assert!(response.body().is_end_stream());
+            assert_eq!(
+                response.headers().get(header::CONTENT_LENGTH),
+                length.map(header::HeaderValue::from_static).as_ref()
+            );
+            assert!(!response.headers().contains_key(header::TRAILER));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn test_h2_to_h1_empty_end_stream_writes_one_terminator_and_reuses_origin() {
     init_proxy().await;
 

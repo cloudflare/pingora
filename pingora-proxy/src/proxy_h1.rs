@@ -163,7 +163,7 @@ where
         // closure (the downstream half finished and dropped rx) from an unexpected one.
         let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
 
-        let watch_delivery = session.downstream_session.as_http2().is_some();
+        let h2 = session.downstream_session.as_http2().is_some();
         // start bi-directional streaming
         let ret = tokio::try_join!(
             self.proxy_handle_downstream(
@@ -175,13 +175,7 @@ where
                 &mut downstream_custom_message_reader,
                 pipe_state.clone(),
             ),
-            self.proxy_handle_upstream(
-                client_session,
-                tx_upstream,
-                rx_downstream,
-                pipe_state,
-                watch_delivery
-            ),
+            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, pipe_state, h2),
         );
 
         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
@@ -273,7 +267,7 @@ where
         tx: mpsc::Sender<HttpTask>,
         mut rx: mpsc::Receiver<HttpTask>,
         pipe_state: Arc<AtomicU8>,
-        watch_delivery: bool,
+        h2_downstream: bool,
     ) -> Result<bool>
     where
         SV: ProxyHttp<DS> + Send + Sync,
@@ -290,7 +284,7 @@ where
             tokio::select! {
                 // Once delivery ends, an unread response can stall forever.
                 // Its connection is unsafe to return to the pool.
-                _ = tx.closed(), if watch_delivery && request_done && !response_done && !upgraded => {
+                _ = tx.closed(), if h2_downstream && request_done && !response_done && !upgraded => {
                     if !PipeState::is_downstream_complete(pipe_state.load(Ordering::Acquire)) {
                         return Error::e_explain(InternalError, "upstream response pipe closed unexpectedly");
                     }
@@ -500,7 +494,7 @@ where
             return Ok(None);
         }
 
-        let response_done = session.write_http_response_tasks(filtered_tasks).await?;
+        let response_done = session.write_proxy_tasks(filtered_tasks, true).await?;
 
         Ok(Some(response_done))
     }

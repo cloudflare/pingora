@@ -1167,37 +1167,31 @@ where
         }
     }
 
-    pub async fn write_response_tasks(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
-        self.filter_response_tasks(&mut tasks).await?;
-        self.downstream_session.response_duplex_vec(tasks).await
+    pub async fn write_response_tasks(&mut self, tasks: Vec<HttpTask>) -> Result<bool> {
+        self.write_proxy_tasks(tasks, false).await
     }
 
-    async fn filter_response_tasks(&mut self, tasks: &mut [HttpTask]) -> Result<()> {
+    async fn write_proxy_tasks(
+        &mut self,
+        mut tasks: Vec<HttpTask>,
+        http_upstream: bool,
+    ) -> Result<bool> {
         let mut seen_upgraded = self.downstream_task_seen_upgraded || self.was_upgraded();
-        for task in tasks {
+        let mut header_only = false;
+        for task in tasks.iter_mut() {
             self.downstream_response_task_filter(task, &mut seen_upgraded)
                 .await?;
+            if let HttpTask::Header(header, end) = task {
+                if http_upstream && self.finish_at_h2_headers(header)? {
+                    *end = true;
+                    header_only = true;
+                }
+            }
         }
         self.downstream_task_seen_upgraded = seen_upgraded;
-        Ok(())
-    }
-
-    // Only direct HTTP upstreams can release an unfinished response when the
-    // downstream task pipe closes. Cache fills and custom exchanges may need
-    // the producer even after the client has received its response.
-    async fn write_http_response_tasks(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
-        self.filter_response_tasks(&mut tasks).await?;
-        // Informational headers can precede the final header in the same batch.
-        for task in &mut tasks {
-            let HttpTask::Header(header, end) = task else {
-                break;
-            };
-            if self.finish_at_h2_headers(header)? {
-                *end = true;
-                // Suppress DATA and trailers batched with the final header.
-                tasks.retain(|t| !matches!(t, HttpTask::Body(..) | HttpTask::Trailer(_)));
-                break;
-            }
+        if header_only {
+            // Keep errors, but suppress any DATA or trailers in the same batch.
+            tasks.retain(|t| !matches!(t, HttpTask::Body(..) | HttpTask::Trailer(_)));
         }
         self.downstream_session.response_duplex_vec(tasks).await
     }
@@ -1206,19 +1200,8 @@ where
         let Some(h2) = self.downstream_session.as_http2() else {
             return Ok(false);
         };
-        let method = &h2.req_header().method;
-        if header.status.is_informational()
-            || (*method == Method::CONNECT && header.status.is_success())
-        {
-            return Ok(false);
-        }
-        if *method != Method::HEAD && !matches!(header.status.as_u16(), 204 | 205 | 304) {
-            return Ok(false);
-        }
-
-        // A request may already have been read while its DATA is still queued
-        // upstream. Cancelling that stream could truncate the upload.
-        if !h2.is_body_empty() || self.cache.enabled() {
+        // Closing the response pipe can interrupt a cache fill or a queued upload.
+        if self.cache.enabled() || !h2.is_body_empty() || header.status.is_informational() {
             return Ok(false);
         }
         #[cfg(feature = "early_body_buffer")]
@@ -1226,15 +1209,19 @@ where
             return Ok(false);
         }
 
-        // HEAD and 304 can carry the representation length (RFC 9110 §8.6).
-        header.remove_header(&header::TRAILER);
+        let method = &h2.req_header().method;
         match header.status.as_u16() {
+            204 | 205 if *method == Method::CONNECT => return Ok(false),
             204 => {
                 header.remove_header(&header::CONTENT_LENGTH);
             }
             205 => header.set_content_length(0)?,
-            _ => {}
+            // HEAD and 304 can carry the representation length (RFC 9110 §8.6).
+            304 => {}
+            _ if *method == Method::HEAD => {}
+            _ => return Ok(false),
         }
+        header.remove_header(&header::TRAILER);
         Ok(true)
     }
 
