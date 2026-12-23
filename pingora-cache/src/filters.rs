@@ -477,6 +477,27 @@ mod tests {
     }
 
     #[test]
+    fn test_resp_no_cache_disables_serve_stale() {
+        let defaults = CacheMetaDefaults::new(|_| Some(Duration::from_secs(10)), 30, 30);
+        for cache_control in [
+            "no-cache",
+            "no-cache, stale-while-revalidate=30, stale-if-error=30",
+        ] {
+            let meta = resp_cacheable_wrapper(
+                build_response(200, &[(CACHE_CONTROL, cache_control)]),
+                &defaults,
+                false,
+            )
+            .unwrap();
+
+            let admitted_at = meta.created();
+            assert!(!meta.is_fresh(admitted_at));
+            assert!(!meta.serve_stale_while_revalidate(admitted_at));
+            assert!(!meta.serve_stale_if_error(admitted_at));
+        }
+    }
+
+    #[test]
     fn test_resp_stale_while_revalidate() {
         // respect defaults
         let meta = resp_cacheable_wrapper(
