@@ -27,7 +27,7 @@ use crate::key::CompactCacheKey;
 
 use async_trait::async_trait;
 use pingora_core::server::ShutdownWatch;
-use pingora_error::{ErrorType::*, OrErr, Result};
+use pingora_error::{ErrorType::*, OkOrErr, OrErr, Result};
 use pingora_lru::{
     async_lru::{hash_key, AsyncEvictionCallback, AsyncLru},
     persistence,
@@ -201,7 +201,14 @@ impl<const N: usize> Manager<N> {
         use serde::ser::SerializeSeq;
         use serde::ser::Serializer as _;
 
-        let items = self.lru.snapshot_shard(shard).await.unwrap_or_default();
+        // An empty shard can be saved, but a missing reply must leave the last file intact.
+        let items = self
+            .lru
+            .snapshot_shard(shard)
+            .await
+            .or_err_with(InternalError, || {
+                format!("async LRU snapshot unavailable for shard {shard}")
+            })?;
         let mut ser = Serializer::new(vec![]);
         let mut seq = ser
             .serialize_seq(Some(items.len()))
@@ -223,13 +230,6 @@ impl<const N: usize> Manager<N> {
         let visitor = CollectItems;
         de.deserialize_seq(visitor)
             .or_err(InternalError, "when deserializing async LRU")
-    }
-
-    /// Insert deserialized items into the LRU at the tail.
-    fn load_shard(&self, items: Vec<(CacheEntryKey, usize)>) {
-        for (key, weight) in items {
-            self.lru.insert_tail(key, weight);
-        }
     }
 }
 
@@ -345,10 +345,27 @@ impl<const N: usize> EvictionManager for Manager<N> {
     /// Each file is deserialized from MessagePack, and the resulting items are
     /// inserted at the tail of the LRU.
     async fn load(&self, dir_path: &str) -> Result<()> {
-        persistence::load_shards(dir_path, FILE_NAME, N, |_i, data| {
-            Self::deserialize_shard(data).map(|items| self.load_shard(items))
+        let mut pending = vec![false; N];
+        persistence::load_shards(dir_path, FILE_NAME, N, |_, data| -> Result<()> {
+            for (key, weight) in Self::deserialize_shard(data)? {
+                let shard = self.lru.insert_tail(key, weight);
+                pending[shard] = true;
+            }
+            Ok(())
         })
         .await;
+
+        // A weight query follows all queued inserts on the destination shard,
+        // so reads immediately after load see the restored entries.
+        for (shard, queued) in pending.into_iter().enumerate() {
+            if queued {
+                self.shard_weight(shard)
+                    .await
+                    .or_err_with(InternalError, || {
+                        format!("async LRU shard {shard} unavailable during load")
+                    })?;
+            }
+        }
         Ok(())
     }
 }
@@ -428,14 +445,92 @@ mod tests {
         assert_eq!(manager.total_size(), 0);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn save_returns_error_when_all_shards_fail() {
+    fn snapshot_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "pingora-async-lru-total-save-failure-{}-{}",
+            "pingora-async-lru-{}-{}",
             std::process::id(),
             rand::random::<u32>()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn load_returns_with_all_entries_visible() {
+        // Queue more than a single actor turn can process on the test runtime.
+        const ITEMS: usize = 16_384;
+        let entries: Vec<_> = (0..ITEMS)
+            .map(|i| {
+                let key = CacheKey::new(i.to_string(), "1").to_compact();
+                (CacheEntryKey::key_only(key), 2usize)
+            })
+            .collect();
+        let dir = snapshot_dir();
+        std::fs::write(
+            dir.join(format!("{FILE_NAME}.0")),
+            rmp_serde::to_vec(&entries).unwrap(),
+        )
+        .unwrap();
+        let (_shutdown, rx) = tokio::sync::watch::channel(false);
+        let manager = Manager::<1>::builder(
+            ITEMS * 2,
+            Arc::new(|_key: CacheEntryKey, _weight| async {}),
+            rx,
+            tokio::runtime::Handle::current(),
+        )
+        .build();
+
+        let result = manager.load(dir.to_str().unwrap()).await;
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
+        // No actor query or other await before the synchronous reads.
+        assert_eq!(manager.total_items(), ITEMS);
+        assert_eq!(manager.total_size(), ITEMS * 2);
+        for (key, weight) in entries {
+            assert_eq!(manager.peek_weight(&key), Some(weight));
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_previous_snapshot_and_rejects_restore() {
+        let dir = snapshot_dir();
+        let path = dir.to_str().unwrap();
+        let build = |rx| {
+            Manager::<1>::builder(
+                100,
+                Arc::new(|_key: CacheEntryKey, _weight| async {}),
+                rx,
+                tokio::runtime::Handle::current(),
+            )
+            .build()
+        };
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let manager = build(rx);
+        // A live shard with no entries is still a valid snapshot.
+        manager.save(path).await.unwrap();
+        let key = CacheKey::new("saved", "1").to_compact();
+        manager.increment_weight(&key, 7, None);
+        manager.save(path).await.unwrap();
+
+        shutdown.send(true).unwrap();
+        shutdown.closed().await;
+        let save_result = manager.save(path).await;
+        let load_result = manager.load(path).await;
+
+        let (_shutdown, rx) = tokio::sync::watch::channel(false);
+        let restored = build(rx);
+        restored.load(path).await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(restored.total_size(), 7);
+        assert_eq!(restored.peek_weight(&CacheEntryKey::key_only(key)), Some(7));
+        assert!(save_result.is_err());
+        assert!(load_result.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn save_returns_error_when_all_shards_fail() {
+        let dir = snapshot_dir();
         for shard in 0..2 {
             // Renaming a temporary file over a directory fails.
             std::fs::create_dir(dir.join(format!("{FILE_NAME}.{shard}"))).unwrap();
