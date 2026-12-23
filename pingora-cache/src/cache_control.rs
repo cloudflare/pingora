@@ -222,7 +222,7 @@ impl DirectiveValue {
     /// `"`s are ignored. The value is capped to [DELTA_SECONDS_OVERFLOW_VALUE].
     pub fn parse_as_delta_seconds(&self) -> Result<u32> {
         match self.parse_as_str()?.parse::<u32>() {
-            Ok(value) => Ok(value),
+            Ok(value) => Ok(value.min(DELTA_SECONDS_OVERFLOW_VALUE)),
             Err(e) => {
                 // delta-seconds expect to handle positive overflow gracefully
                 if e.kind() == &IntErrorKind::PosOverflow {
@@ -252,7 +252,7 @@ impl DirectiveValue {
         // [Self::parse_as_delta_seconds].
         let s = self.parse_as_str()?;
         match s.parse::<u32>() {
-            Ok(value) => Ok(value),
+            Ok(value) => Ok(value.min(DELTA_SECONDS_OVERFLOW_VALUE)),
             Err(e) if e.kind() == &IntErrorKind::PosOverflow => Ok(DELTA_SECONDS_OVERFLOW_VALUE),
             Err(int_err) => {
                 // Fall back to parsing as a non-negative finite float and floor.
@@ -1111,6 +1111,30 @@ mod tests {
         let req = build_request(CACHE_CONTROL, "only-if-cached=1");
         let cc = CacheControl::from_req_headers(&req).unwrap();
         assert!(cc.only_if_cached())
+    }
+
+    #[test]
+    fn test_parse_as_delta_seconds_caps_large_integers() {
+        for seconds in [2_147_483_648, u32::MAX] {
+            let value = DirectiveValue(seconds.to_string().into_bytes());
+            assert_eq!(
+                value.parse_as_delta_seconds().unwrap(),
+                DELTA_SECONDS_OVERFLOW_VALUE,
+                "for input {seconds}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_as_delta_seconds_floor_caps_large_integers() {
+        for seconds in [2_147_483_648, u32::MAX] {
+            let value = DirectiveValue(seconds.to_string().into_bytes());
+            assert_eq!(
+                value.parse_as_delta_seconds_floor().unwrap(),
+                DELTA_SECONDS_OVERFLOW_VALUE,
+                "for input {seconds}"
+            );
+        }
     }
 
     #[test]
