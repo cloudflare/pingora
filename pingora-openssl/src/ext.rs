@@ -179,6 +179,21 @@ pub fn ssl_add_chain_cert(ssl: &mut SslRef, cert: &X509Ref) -> Result<(), ErrorS
 /// This function is specific to BoringSSL. This function is noop for OpenSSL.
 pub fn ssl_set_renegotiate_mode_freely(_ssl: &mut SslRef) {}
 
+/// Set the signature algorithms for this connection only.
+pub fn ssl_set_sigalgs_list(ssl: &mut SslRef, sigalgs: &str) -> Result<(), ErrorStack> {
+    let sigalgs = CString::new(sigalgs).map_err(|_| ErrorStack::get())?;
+    unsafe {
+        // SSL_set1_sigalgs_list is a macro over SSL_ctrl.
+        cvt(SSL_ctrl(
+            ssl.as_ptr(),
+            openssl_sys::SSL_CTRL_SET_SIGALGS_LIST,
+            0,
+            sigalgs.as_ptr() as *mut c_void,
+        ))?;
+    }
+    Ok(())
+}
+
 /// Set the curves/groups of `ssl`
 ///
 /// See [set_groups_list](https://www.openssl.org/docs/manmaster/man3/SSL_CTX_set1_curves.html).
