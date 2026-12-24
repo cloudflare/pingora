@@ -29,7 +29,7 @@ async fn reserve_and_send(
     writer: &mut SendStream<Bytes>,
     remaining: &mut Bytes,
     end: bool,
-) -> Result<()> {
+) -> Result<usize> {
     // reserve remaining bytes then wait
     writer.reserve_capacity(remaining.len());
     let res = std::future::poll_fn(|cx| writer.poll_capacity(cx)).await;
@@ -39,11 +39,12 @@ async fn reserve_and_send(
         Some(ready) => {
             let n = ready.or_err(H2Error, "while waiting for capacity")?;
             let remaining_size = remaining.len();
-            let data_to_send = remaining.split_to(std::cmp::min(remaining_size, n));
+            let len = remaining_size.min(n);
+            let data_to_send = remaining.split_to(len);
             writer
                 .send_data(data_to_send, remaining.is_empty() && end)
                 .or_err(WriteError, "while writing h2 request body")?;
-            Ok(())
+            Ok(len)
         }
     }
 }
@@ -54,6 +55,16 @@ pub async fn write_body(
     data: Bytes,
     end: bool,
     write_timeout: Option<Duration>,
+) -> Result<()> {
+    write_body_counted(writer, data, end, write_timeout, &mut 0).await
+}
+
+async fn write_body_counted(
+    writer: &mut SendStream<Bytes>,
+    data: Bytes,
+    end: bool,
+    write_timeout: Option<Duration>,
+    accepted: &mut usize,
 ) -> Result<()> {
     let mut remaining = data;
 
@@ -66,18 +77,17 @@ pub async fn write_body(
     }
 
     loop {
-        match write_timeout {
-            Some(t) => match timeout(t, reserve_and_send(writer, &mut remaining, end)).await {
+        let send = reserve_and_send(writer, &mut remaining, end);
+        *accepted += match write_timeout {
+            Some(t) => match timeout(t, send).await {
                 Ok(res) => res?,
                 Err(_) => Error::e_explain(
                     WriteTimedout,
                     format!("while writing h2 request body, timeout: {t:?}"),
                 )?,
             },
-            None => {
-                reserve_and_send(writer, &mut remaining, end).await?;
-            }
-        }
+            None => send.await?,
+        };
         if remaining.is_empty() {
             return Ok(());
         }
