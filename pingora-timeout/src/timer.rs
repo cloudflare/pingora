@@ -12,21 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Lightweight timer for systems with high rate of operations with timeout
-//! associated with them
+//! Shared timers for [`crate::timeout()`] and [`crate::sleep()`].
 //!
-//! Users don't need to interact with this module.
-//!
-//! The idea is to bucket timers into finite time slots so that operations that
-//! start and end quickly don't have to create their own timers all the time
-//!
-//! Benchmark:
-//! - create 7.809622ms total, 78ns avg per iteration
-//! - drop: 1.348552ms total, 13ns avg per iteration
-//!
-//! tokio timer:
-//! - create 34.317439ms total, 343ns avg per iteration
-//! - drop: 10.694154ms total, 106ns avg per iteration
+//! Each registering thread has its own timer tree. Deadlines in the same 10 ms tick
+//! on that thread share a timer. Dropping a [`TimerStub`] drops the subscription.
+//! The clock thread removes the shared timer when it expires.
 
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
