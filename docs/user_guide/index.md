@@ -12,6 +12,7 @@ In this guide, we will cover the most used features, operations and settings of 
 * [Handling panics](panic.md)
 * [Error logging](error_log.md)
 * [Prometheus](prom.md)
+* [Trace a proxied request with OpenTelemetry](tracing.md)
 
 ## Building HTTP proxies
 * [Life of a request: `pingora-proxy` phases and filters](phase.md)
@@ -30,4 +31,3 @@ In this guide, we will cover the most used features, operations and settings of 
 * Pingora async runtime and threading model
 * Background Service
 * Blocking code in async context
-* Tracing
