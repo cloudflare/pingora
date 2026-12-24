@@ -2,6 +2,9 @@ on: [push, pull_request]
 
 name: build
 
+permissions:
+  contents: read
+
 env:
   OPENRESTY_VERSION: 1.27.1.2
   OPENRESTY_SHA256: 74f076f7e364b2a99a6c5f9bb531c27610c78985abe956b442b192a2295f7548
