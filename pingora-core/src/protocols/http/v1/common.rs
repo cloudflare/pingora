@@ -88,8 +88,7 @@ fn parse_connection_header(value: &[u8]) -> ConnectionValue {
         ConnectionValue::new().upgrade()
     } else {
         // slow path, parse the connection value
-        let mut close = false;
-        let mut upgrade = false;
+        let mut conn = ConnectionValue::new();
         let value = str::from_utf8(value).unwrap_or("");
         for token in value
             .split(',')
@@ -97,21 +96,14 @@ fn parse_connection_header(value: &[u8]) -> ConnectionValue {
             .filter(|&x| !x.is_empty())
         {
             if token.eq_ignore_ascii_case(CLOSE) {
-                close = true;
+                conn.close = true;
             } else if token.eq_ignore_ascii_case(UPGRADE) {
-                upgrade = true;
-            }
-            if upgrade && close {
-                return ConnectionValue::new().upgrade().close();
+                conn.upgrade = true;
+            } else if token.eq_ignore_ascii_case(KEEP_ALIVE) {
+                conn.keep_alive = true;
             }
         }
-        if close {
-            ConnectionValue::new().close()
-        } else if upgrade {
-            ConnectionValue::new().upgrade()
-        } else {
-            ConnectionValue::new()
-        }
+        conn
     }
 }
 
@@ -250,10 +242,10 @@ pub(super) fn buf_to_content_length(header_value: Option<&[u8]>) -> Result<Optio
 pub(super) fn is_buf_keepalive(header_value: Option<&HeaderValue>) -> Option<bool> {
     header_value.and_then(|value| {
         let value = parse_connection_header(value.as_bytes());
-        if value.keep_alive {
-            Some(true)
-        } else if value.close {
+        if value.close {
             Some(false)
+        } else if value.keep_alive {
+            Some(true)
         } else {
             None
         }
@@ -433,6 +425,18 @@ mod test {
         StatusCode, Version,
     };
     use rstest::rstest;
+
+    #[rstest]
+    #[case("keep-alive", Some(true))]
+    #[case("Keep-Alive, Upgrade", Some(true))]
+    #[case("upgrade, keep-alive", Some(true))]
+    #[case("close", Some(false))]
+    #[case("keep-alive, close", Some(false))]
+    #[case("upgrade", None)]
+    fn test_is_buf_keepalive(#[case] value: &'static str, #[case] expected: Option<bool>) {
+        let value = HeaderValue::from_static(value);
+        assert_eq!(is_buf_keepalive(Some(&value)), expected);
+    }
 
     #[test]
     fn test_validate_content_length() {
