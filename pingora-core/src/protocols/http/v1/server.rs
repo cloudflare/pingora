@@ -459,6 +459,12 @@ impl HttpSession {
                             if let Some(new_buf) = escape_illegal_request_line(&buf) {
                                 buf = new_buf;
                                 already_read = buf.len();
+                            } else if !buf.contains(&b'\n') {
+                                // A fragmented request line with unescaped spaces can trigger
+                                // `Version`/`Token` before the trailing `HTTP/1.x\n` arrives.
+                                // Keep reading until the request line completes (or exceeds
+                                // `MAX_HEADER_SIZE`) before rejecting it.
+                                break;
                             } else {
                                 debug!("Invalid request header from {:?}", self.underlying_stream);
                                 buf.truncate(MAX_ERR_BUF_LEN);
@@ -3131,6 +3137,21 @@ mod tests_stream {
         let input =
             BytesMut::from(&b"GET  HTTP/1.1\r\nHost: pingora.org\r\nContent-Length: 3\r\n\r\n"[..]);
         assert!(escape_illegal_request_line(&input).is_none());
+    }
+
+    #[tokio::test]
+    async fn read_request_fragmented_illegal_uri() {
+        init_log();
+        let mock_io = Builder::new()
+            .read(b"GET /a?q=<\"b c\"> HTTP")
+            .read(b"/1.1\r\nHost: pingora.org\r\n\r\n")
+            .build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap().unwrap();
+        assert_eq!(
+            http_stream.req_header().raw_path(),
+            b"/a?q=%3C%22b%20c%22%3E"
+        );
     }
 
     #[tokio::test]
