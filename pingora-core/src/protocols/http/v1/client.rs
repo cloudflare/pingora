@@ -48,6 +48,8 @@ struct ResponseState {
     request_written: Option<Box<RequestHeader>>,
     // Tracks whether upgrade handshake was successfully completed
     upgraded: bool,
+    // Tracks whether downstream request body started sending upgraded bytes
+    received_upgrade_req_body: bool,
     // Tracks whether the response read was ever close-delimited
     // (even after body complete)
     close_delimited_resp: bool,
@@ -76,8 +78,6 @@ pub struct HttpSession {
     bytes_sent: usize,
     /// Total response body payload bytes received from upstream
     body_recv: usize,
-    // Tracks whether downstream request body started sending upgraded bytes
-    received_upgrade_req_body: bool,
 }
 
 /// HTTP 1.x client session
@@ -101,6 +101,7 @@ impl HttpSession {
                 response_header: None,
                 request_written: None,
                 upgraded: false,
+                received_upgrade_req_body: false,
                 close_delimited_resp: false,
                 allow_h1_response_invalid_content_length: false,
                 response_parser_config: ResponseParserConfig::default(),
@@ -113,7 +114,6 @@ impl HttpSession {
             digest,
             bytes_sent: 0,
             body_recv: 0,
-            received_upgrade_req_body: false,
         }
     }
 
@@ -270,7 +270,7 @@ impl HttpSession {
 
     fn maybe_force_close_body_reader(&mut self) {
         if self.response.upgraded
-            && self.received_upgrade_req_body
+            && self.response.received_upgrade_req_body
             && !self.response.body_reader.body_done()
         {
             // request is done, reset the response body to close
@@ -917,7 +917,7 @@ impl HttpSession {
     /// converted to http1.0 mode (pass through bytes as-is).
     pub fn maybe_upgrade_body_writer(&mut self) {
         if self.was_upgraded() {
-            self.received_upgrade_req_body = true;
+            self.response.received_upgrade_req_body = true;
             self.body_writer.convert_to_close_delimited();
         }
     }
