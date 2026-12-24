@@ -38,6 +38,31 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 
         b.iter(|| continuum.node(random_string().as_bytes()))
     });
+
+    c.bench_function("lookup_100_buckets", |b| {
+        let continuum = Continuum::new(&buckets());
+        let keys: Vec<String> = (0..4096).map(|i| format!("key-{i}-payload")).collect();
+        let mut idx = 0usize;
+        b.iter(|| {
+            let res = continuum.node(keys[idx & 4095].as_bytes());
+            idx = idx.wrapping_add(1);
+            res
+        })
+    });
+
+    c.bench_function("lookup_large_ring_400k", |b| {
+        let large: Vec<Bucket> = (1..254)
+            .map(|i| Bucket::new(format!("127.0.0.{i}:6443").parse().unwrap(), 10))
+            .collect();
+        let continuum = Continuum::new(&large);
+        let keys: Vec<String> = (0..4096).map(|i| format!("key-{i}-payload")).collect();
+        let mut idx = 0usize;
+        b.iter(|| {
+            let res = continuum.node(keys[idx & 4095].as_bytes());
+            idx = idx.wrapping_add(1);
+            res
+        })
+    });
 }
 
 criterion_group!(benches, criterion_benchmark);
