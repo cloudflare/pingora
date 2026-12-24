@@ -100,6 +100,11 @@ pub struct TcpSocketOptions {
     /// This is mostly useful when binding to `[::]`, which on most Unix distributions
     /// will bind to both IPv4 and IPv6 addresses by default.
     pub ipv6_only: Option<bool>,
+    /// Set IP_FREEBIND or IPV6_FREEBIND so the listener can bind an address
+    /// before it is assigned to a local interface. Linux only; enabling this
+    /// on another platform returns a bind error.
+    /// See the [man page](https://man7.org/linux/man-pages/man7/ip.7.html) for more information.
+    pub freebind: bool,
     /// Enable TCP fast open and set the backlog size of it.
     /// See the [man page](https://man7.org/linux/man-pages/man7/tcp.7.html) for more information.
     pub tcp_fastopen: Option<usize>,
@@ -186,6 +191,31 @@ fn apply_tcp_socket_options(sock: &TcpSocket, opt: Option<&TcpSocketOptions>) ->
     };
 
     let socket_ref = socket2::SockRef::from(sock);
+
+    if opt.freebind {
+        #[cfg(target_os = "linux")]
+        {
+            if sock
+                .local_addr()
+                .or_err(BindError, "failed to inspect socket domain")?
+                .is_ipv6()
+            {
+                socket_ref
+                    .set_freebind_v6(true)
+                    .or_err(BindError, "failed to set IPV6_FREEBIND")?;
+            } else {
+                socket_ref
+                    .set_freebind_v4(true)
+                    .or_err(BindError, "failed to set IP_FREEBIND")?;
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        return pingora_error::Error::e_explain(
+            BindError,
+            "IP_FREEBIND is not supported on this platform",
+        );
+    }
 
     if let Some(ipv6_only) = opt.ipv6_only {
         socket_ref
@@ -573,6 +603,52 @@ mod test {
         tokio::net::TcpStream::connect(format!("[::1]:{port}"))
             .await
             .expect("can connect to v6 addr");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_freebind_sets_socket_options() {
+        let sock_opt = TcpSocketOptions {
+            freebind: true,
+            ..Default::default()
+        };
+
+        let v4 = TcpSocket::new_v4().unwrap();
+        apply_tcp_socket_options(&v4, Some(&sock_opt)).unwrap();
+        assert!(socket2::SockRef::from(&v4).freebind_v4().unwrap());
+
+        let v6 = TcpSocket::new_v6().unwrap();
+        apply_tcp_socket_options(&v6, Some(&sock_opt)).unwrap();
+        assert!(socket2::SockRef::from(&v6).freebind_v6().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_listen_tcp_freebind_nonlocal_address() {
+        let mut builder = ListenerEndpoint::builder();
+        // TEST-NET-1 is not assigned to a local interface.
+        builder.listen_addr(ServerAddress::Tcp(
+            "192.0.2.1:0".into(),
+            Some(TcpSocketOptions {
+                freebind: true,
+                ..Default::default()
+            }),
+        ));
+
+        let listener = builder.listen(None).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip().to_string(), "192.0.2.1");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn test_freebind_unsupported() {
+        let sock_opt = TcpSocketOptions {
+            freebind: true,
+            ..Default::default()
+        };
+
+        let sock = TcpSocket::new_v4().unwrap();
+        assert!(apply_tcp_socket_options(&sock, Some(&sock_opt)).is_err());
     }
 
     #[cfg(unix)]
