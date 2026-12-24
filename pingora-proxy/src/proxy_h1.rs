@@ -363,8 +363,7 @@ where
                             client_session.maybe_upgrade_body_writer();
                             data.take()
                         }
-                        Some(HttpTask::Body(data, _)) if !upgraded && !response_done
-                            && client_session.get_status().is_some_and(|s| !s.is_informational()) => data.take(),
+                        Some(HttpTask::Body(data, _)) if !upgraded && !response_done && !client_session.is_upgrade_req() => data.take(),
                         _ => None,
                     };
                     if let Some(data) = payload {
@@ -1925,6 +1924,15 @@ mod tests {
 
     #[tokio::test]
     async fn response_body_progresses_while_upload_is_blocked() {
+        assert_response_during_upload(true).await;
+    }
+
+    #[tokio::test]
+    async fn response_header_progresses_while_upload_is_blocked() {
+        assert_response_during_upload(false).await;
+    }
+
+    async fn assert_response_during_upload(header_first: bool) {
         let (upstream, mut origin) = tokio::io::duplex(4096);
         let mut client = HttpSessionV1::new(Box::new(upstream));
         let mut request = RequestHeader::build("POST", b"/", None).unwrap();
@@ -1942,20 +1950,35 @@ mod tests {
         let (requests, rx) = mpsc::channel(1);
         let state = Arc::new(AtomicU8::new(PipeState::Active as u8));
         let exchange = async {
+            let payload = Bytes::from(vec![b'x'; 8192]);
+            let send_payload = async {
+                requests
+                    .send(HttpTask::Body(Some(payload.clone()), true))
+                    .await
+                    .unwrap();
+                drop(requests.reserve().await.unwrap());
+            };
+            tokio::pin!(send_payload);
+            if !header_first {
+                send_payload.as_mut().await;
+                origin
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(responses.recv().await, Some(HttpTask::Header(h, false)) if h.status.as_u16() == 100)
+                );
+            }
             origin
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
                 .await
                 .unwrap();
-            assert!(matches!(
-                responses.recv().await,
-                Some(HttpTask::Header(_, false))
-            ));
-            let payload = Bytes::from(vec![b'x'; 8192]);
-            requests
-                .send(HttpTask::Body(Some(payload.clone()), true))
-                .await
-                .unwrap();
-            drop(requests.reserve().await.unwrap());
+            assert!(
+                matches!(responses.recv().await, Some(HttpTask::Header(h, false)) if h.status.as_u16() == 200)
+            );
+            if header_first {
+                send_payload.await;
+            }
             origin.write_all(b"ready").await.unwrap();
             let Some(HttpTask::Body(Some(reply), true)) = responses.recv().await else {
                 panic!("expected a complete response before the upload finishes");
