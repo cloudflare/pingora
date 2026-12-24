@@ -150,6 +150,8 @@ pub struct HttpSession {
     pipelining_enabled: bool,
     /// Maximum number of fields accepted in the HTTP/1 request head.
     header_limit: HeaderLimit,
+    /// Maximum size in bytes of the HTTP/1 request head.
+    header_size_limit: usize,
     /// Pipelined bytes from the previous request on the same keep-alive connection,
     /// to be parsed as the start of this session's request. Consumed on the first
     /// call to [`Self::read_request`]. Set via [`Self::set_pipelined_prefix`] after
@@ -213,6 +215,7 @@ impl HttpSession {
             proxy_tasks_enabled: false,
             pipelining_enabled: false,
             header_limit: HeaderLimit::default(),
+            header_size_limit: MAX_HEADER_SIZE,
             pipelined_prefix: None,
             idle_bytes_stashed: false,
         }
@@ -314,13 +317,15 @@ impl HttpSession {
         let mut skip_next_read = already_read != 0;
         let mut detached_suffix = None;
         loop {
-            if already_read > MAX_HEADER_SIZE {
-                /* NOTE: this check only blocks second read. The first large read is allowed
-                since the buf is already allocated. The goal is to avoid slowly bloating
-                this buffer */
+            /* NOTE: this check only blocks second read. The first large read is allowed
+            since the buf is already allocated. The goal is to avoid slowly bloating
+            this buffer. A complete header from that read is checked once parsed. A pipelined
+            prefix not yet parsed is skipped: it may hold a body and later requests beyond
+            this head, so its length is not a head size. */
+            if !skip_next_read && already_read > self.header_size_limit {
                 return Error::e_explain(
                     InvalidHTTPHeader,
-                    format!("Request header larger than {MAX_HEADER_SIZE}"),
+                    format!("Request header larger than {}", self.header_size_limit),
                 );
             }
 
@@ -344,6 +349,12 @@ impl HttpSession {
                 let parsed = parse_request(&mut storage, &buf, self.header_limit);
                 match parsed {
                     Ok(ParseStatus::Complete(s, req)) => {
+                        if s > self.header_size_limit {
+                            return Error::e_explain(
+                                InvalidHTTPHeader,
+                                format!("Request header larger than {}", self.header_size_limit),
+                            );
+                        }
                         self.raw_header = Some(BufRef(0, s));
 
                         // We have the header name and values we parsed to be just 0 copy Bytes
@@ -1045,6 +1056,14 @@ impl HttpSession {
     /// Set the maximum number of fields accepted in the request head.
     pub fn set_header_count_limit(&mut self, limit: HeaderLimit) {
         self.header_limit = limit;
+    }
+
+    /// Set the maximum size in bytes of the request head: the request line, the header fields
+    /// and the blank line that ends them. A larger request head fails `read_request` with
+    /// `InvalidHTTPHeader`. The size is measured after illegal bytes in the request target
+    /// are percent-escaped. The default is 1 MiB - 1.
+    pub fn set_header_size_limit(&mut self, limit: usize) {
+        self.header_size_limit = limit;
     }
 
     /// Set pipelined bytes to be parsed as the start of this session's request.
@@ -3030,6 +3049,66 @@ mod tests_stream {
 
         assert_eq!(session.req_header().headers.len(), 4096);
         assert_eq!(session.req_header().headers["x-4094"], "value-4094");
+    }
+
+    #[tokio::test]
+    async fn header_size_limit() {
+        let input = b"GET / HTTP/1.1\r\nHost: pingora.org\r\nX-Pad: 0123456789\r\n\r\n";
+
+        // the whole head within the limit
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(input.len());
+        session.read_request().await.unwrap();
+        assert_eq!(session.req_header().headers["x-pad"], "0123456789");
+
+        // one byte over, complete in a single read
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(input.len() - 1);
+        let error = session.read_request().await.unwrap_err();
+        assert_eq!(error.etype(), &InvalidHTTPHeader);
+        assert!(error.to_string().contains("larger than"));
+
+        // over the limit before the head is complete: refused without another read
+        let mock_io = Builder::new().read(&input[..20]).build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(10);
+        let error = session.read_request().await.unwrap_err();
+        assert_eq!(error.etype(), &InvalidHTTPHeader);
+        assert!(error.to_string().contains("larger than"));
+    }
+
+    #[tokio::test]
+    async fn header_size_limit_counts_only_the_head_of_a_pipelined_prefix() {
+        let head = b"POST /b HTTP/1.1\r\nHost: pingora.org\r\nContent-Length: 64\r\n\r\n";
+        let mut prefix = BytesMut::from(&head[..]);
+        prefix.extend_from_slice(&[b'x'; 64]);
+        prefix.extend_from_slice(b"GET /c HTTP/1.1\r\nHost: pingora.org\r\n\r\n");
+
+        // the prefix is over the limit, its first head is not
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(head.len());
+        session.set_pipelined_prefix(prefix.clone());
+        session.read_request().await.unwrap().unwrap();
+        assert_eq!(session.req_header().uri.path(), "/b");
+
+        // a head in the prefix over the limit is still refused
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(head.len() - 1);
+        session.set_pipelined_prefix(prefix);
+        let error = session.read_request().await.unwrap_err();
+        assert_eq!(error.etype(), &InvalidHTTPHeader);
+
+        // a partial head in the prefix over the limit is refused before the next read
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(10);
+        session.set_pipelined_prefix(BytesMut::from(&head[..20]));
+        let error = session.read_request().await.unwrap_err();
+        assert_eq!(error.etype(), &InvalidHTTPHeader);
     }
 
     #[tokio::test]
