@@ -42,6 +42,11 @@ impl BackendSelection for KetamaHashing {
         let buckets: Vec<_> = backends
             .iter()
             .filter_map(|b| {
+                // `Bucket::new` panics on a weight of zero, so leave such backends off the
+                // ring. They are then never selected.
+                if b.weight == 0 {
+                    return None;
+                }
                 // FIXME: ketama only supports Inet addr, UDS addrs are ignored here
                 if let SocketAddr::Inet(addr) = b.addr {
                     Some(Bucket::new(addr, b.weight as u32))
@@ -170,5 +175,30 @@ mod test {
             .filter(|i| hash.iter(format!("key{i}").as_bytes()).next() == Some(&b2))
             .count();
         assert!(on_b2 > 2500, "weight 3 backend got {on_b2} of 4000 keys");
+    }
+
+    #[test]
+    fn test_ketama_skips_zero_weight_backends() {
+        let b1 = Backend::new("1.1.1.1:80").unwrap();
+        let b2 = Backend::new_with_weight("1.0.0.1:80", 0).unwrap();
+        let backends = BTreeSet::from_iter([b1.clone(), b2]);
+        let hash = Arc::new(KetamaHashing::build(&backends));
+
+        for i in 0..100 {
+            let mut iter = hash.iter(format!("key{i}").as_bytes());
+            assert_eq!(iter.next(), Some(&b1));
+        }
+    }
+
+    #[test]
+    fn test_ketama_all_zero_weight_returns_none_instead_of_panicking() {
+        let b1 = Backend::new_with_weight("1.1.1.1:80", 0).unwrap();
+        let b2 = Backend::new_with_weight("1.0.0.1:80", 0).unwrap();
+        let backends = BTreeSet::from_iter([b1, b2]);
+        let hash = Arc::new(KetamaHashing::build(&backends));
+
+        let mut iter = hash.iter(b"test");
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
     }
 }

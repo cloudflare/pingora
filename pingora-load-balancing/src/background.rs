@@ -117,6 +117,10 @@ impl TaskSchedule {
         self.next = self.frequency.map(|frequency| base + frequency);
     }
 
+    fn retry_at(&mut self, at: Instant) {
+        self.next = Some(at);
+    }
+
     fn next(&self) -> Option<Instant> {
         self.next
     }
@@ -157,6 +161,28 @@ impl BackgroundSchedule {
         if let Some(schedule) = self.update.as_mut() {
             schedule.finished_at(base);
         }
+    }
+
+    /// Reschedule a failed one-shot update, which would otherwise never run
+    /// again. Returns whether a retry was scheduled. Periodic updates already
+    /// run again at their next interval, so this leaves them alone.
+    ///
+    /// A one-shot health check that has not run yet is deferred to the same
+    /// instant. It must not spend its only pass on the membership from before
+    /// discovery has succeeded, or the backends it finds would never be checked.
+    fn retry_one_shot_update(&mut self, at: Instant) -> bool {
+        match self.update.as_mut() {
+            Some(schedule) if schedule.is_once() => {
+                schedule.retry_at(at);
+            }
+            _ => return false,
+        }
+        if let Some(health_check) = self.health_check.as_mut() {
+            if health_check.is_once() && health_check.next().is_some() {
+                health_check.retry_at(at);
+            }
+        }
+        true
     }
 
     fn health_check_finished_at(&mut self, base: Instant) {
@@ -272,6 +298,11 @@ where
     }
 }
 
+/// The first delay before retrying a failed one-shot group update.
+const INITIAL_ONE_SHOT_UPDATE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+/// The longest delay between retries of a failed one-shot group update.
+const MAX_ONE_SHOT_UPDATE_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
 impl<S: Send + Sync + BackendSelection + 'static> LoadBalancerGroup<S>
 where
     S::Config: 'static,
@@ -295,6 +326,7 @@ where
             now,
         );
         let mut ready_generation = None;
+        let mut one_shot_retry_backoff = INITIAL_ONE_SHOT_UPDATE_RETRY_BACKOFF;
 
         loop {
             if *shutdown.borrow() {
@@ -316,8 +348,21 @@ where
                         schedule.update_finished_at(now);
                     }
                     Raced::Completed(Err(error)) => {
-                        log::error!("load balancer group update failed: {error}");
-                        schedule.update_finished_at(now);
+                        // One-shot discovery has no next interval. Without a
+                        // retry, a single transient failure would leave the
+                        // group with no backends, and a pending readiness
+                        // notification would never be sent.
+                        if schedule.retry_one_shot_update(Instant::now() + one_shot_retry_backoff) {
+                            log::error!(
+                                "load balancer group update failed, retrying in {:?}: {error}",
+                                one_shot_retry_backoff
+                            );
+                            one_shot_retry_backoff =
+                                (one_shot_retry_backoff * 2).min(MAX_ONE_SHOT_UPDATE_RETRY_BACKOFF);
+                        } else {
+                            log::error!("load balancer group update failed: {error}");
+                            schedule.update_finished_at(now);
+                        }
                     }
                 }
             }
@@ -522,6 +567,52 @@ mod tests {
         assert!(!schedule.update_is_due(now));
         assert!(schedule.is_idle());
         assert_eq!(schedule.next(now), now + BackgroundSchedule::NEVER);
+    }
+
+    #[test]
+    fn failed_one_time_update_is_rescheduled() {
+        let now = Instant::now();
+        let retry = now + Duration::from_secs(1);
+        let mut schedule = BackgroundSchedule::new(Some(None), None, now);
+
+        assert!(schedule.retry_one_shot_update(retry));
+        assert!(!schedule.update_is_due(now));
+        assert!(schedule.update_is_due(retry));
+        assert!(!schedule.is_idle());
+        assert_eq!(schedule.next(now), retry);
+    }
+
+    #[test]
+    fn failed_one_time_update_defers_pending_one_time_health_check() {
+        let now = Instant::now();
+        let retry = now + Duration::from_secs(1);
+        let mut schedule = BackgroundSchedule::new(Some(None), Some(None), now);
+
+        assert!(schedule.retry_one_shot_update(retry));
+        assert!(!schedule.health_check_is_due(now));
+        assert!(schedule.health_check_is_due(retry));
+
+        // A periodic health check keeps its own schedule.
+        let frequency = Duration::from_secs(5);
+        let mut schedule = BackgroundSchedule::new(Some(None), Some(Some(frequency)), now);
+        assert!(schedule.retry_one_shot_update(retry));
+        assert!(schedule.health_check_is_due(now));
+
+        // A one-time health check that already ran stays finished.
+        let mut schedule = BackgroundSchedule::new(Some(None), Some(None), now);
+        schedule.health_check_finished_at(now);
+        assert!(schedule.retry_one_shot_update(retry));
+        assert_eq!(schedule.next_health_check(), None);
+    }
+
+    #[test]
+    fn failed_periodic_update_is_not_rescheduled_early() {
+        let now = Instant::now();
+        let mut schedule = BackgroundSchedule::new(Some(Some(Duration::from_secs(10))), None, now);
+
+        assert!(!schedule.retry_one_shot_update(now + Duration::from_secs(1)));
+        let mut schedule = BackgroundSchedule::new(None, Some(None), now);
+        assert!(!schedule.retry_one_shot_update(now + Duration::from_secs(1)));
     }
 
     #[test]
