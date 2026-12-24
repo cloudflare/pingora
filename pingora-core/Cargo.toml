@@ -64,7 +64,6 @@ rand = "0.8"
 ahash = { workspace = true }
 unicase = "2"
 brotli = "3"
-openssl-probe = "0.1.6"
 tokio-test = "0.4"
 zstd = "0.14.3"
 httpdate = "1"
