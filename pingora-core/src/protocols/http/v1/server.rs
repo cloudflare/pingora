@@ -1061,6 +1061,14 @@ impl HttpSession {
         self.pipelined_prefix = Some(prefix);
     }
 
+    /// Return the number of bytes buffered by the previous session without consuming them.
+    ///
+    /// The prefix may contain part of the request head, the body, or even later requests.
+    /// Returns zero if no prefix is set or once [`Self::read_request`] takes it.
+    pub fn pipelined_prefix_len(&self) -> usize {
+        self.pipelined_prefix.as_ref().map_or(0, BytesMut::len)
+    }
+
     /// Take ownership of bytes read past the end of this session's request
     /// body. When non-empty, those bytes are the start of a pipelined
     /// follow-up request on the same keep-alive connection and should be
@@ -4329,6 +4337,7 @@ mod test_pipelining {
         let mock_io = Builder::new().read(rest).build();
         let mut s = HttpSession::new(Box::new(mock_io));
         s.set_pipelined_prefix(BytesMut::from(&prefix[..]));
+        assert_eq!(s.pipelined_prefix_len(), prefix.len());
         let n = s
             .read_request()
             .await
@@ -4643,7 +4652,7 @@ mod test_pipelining {
             b"POST /one HTTP/1.1\r\nHost: pingora.org\r\nTransfer-Encoding: chunked\r\n\r\n";
         // Ends mid trailer section: the final CRLF that terminates it is still on the wire.
         let req1_tail = b"1\r\na\r\n0\r\nX-Test: one\r\n";
-        let req2 = b"GET /two HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let req2 = b"POST /two HTTP/1.1\r\nHost: pingora.org\r\nContent-Length: 4\r\n\r\nbody";
         let mut rest = BytesMut::from(&b"\r\n"[..]);
         rest.extend_from_slice(req2);
 
@@ -4670,13 +4679,17 @@ mod test_pipelining {
         assert_eq!(prefix.as_ref(), req2);
 
         let mut next = HttpSession::new(stream);
+        assert_eq!(next.pipelined_prefix_len(), 0);
         next.set_pipelining_enabled(true);
         next.set_pipelined_prefix(prefix);
+        assert_eq!(next.pipelined_prefix_len(), req2.len());
         next.read_request()
             .await
             .unwrap()
             .expect("pipelined request must parse");
+        assert_eq!(next.pipelined_prefix_len(), 0);
         assert_eq!(next.req_header().uri.path(), "/two");
+        assert_eq!(next.read_body_bytes().await.unwrap().unwrap(), &b"body"[..]);
     }
 
     /// The URI-escape path detaches everything past the first CRLFCRLF, but httparse also
