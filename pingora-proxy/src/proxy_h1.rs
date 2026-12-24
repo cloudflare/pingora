@@ -357,6 +357,30 @@ where
                     // end must not be taken for the end of the upgraded stream, or the
                     // connection closes right after the 101.
                     let pre_upgrade_end = matches!(body, Some(HttpTask::Body(_, true)));
+                    let mut body = body;
+                    let payload = match &mut body {
+                        Some(HttpTask::UpgradedBody(data, _)) if upgraded && !response_done => {
+                            client_session.maybe_upgrade_body_writer();
+                            data.take()
+                        }
+                        Some(HttpTask::Body(data, _)) if !upgraded && !response_done && !client_session.is_upgrade_req() => data.take(),
+                        _ => None,
+                    };
+                    if let Some(data) = payload {
+                        match client_session.write_body_duplex(&data, &tx, &mut response_done).await {
+                            Err(e) => {
+                                let _ = tx.send(HttpTask::Failed(e.into_up())).await;
+                                return Ok(false);
+                            }
+                            Ok(Err(e)) => {
+                                request_done = true;
+                                upstream_can_reuse = false;
+                                send_error = Some(e.into_up());
+                                continue;
+                            }
+                            Ok(Ok(_)) => {}
+                        }
+                    }
                     match send_body_to1(client_session, body).await {
                         Ok(send_done) => {
                             request_done = send_done;
@@ -1898,6 +1922,85 @@ mod tests {
         assert!(!message.contains("failed:  "), "{message}");
     }
 
+    #[tokio::test]
+    async fn response_body_progresses_while_upload_is_blocked() {
+        assert_response_during_upload(true).await;
+    }
+
+    #[tokio::test]
+    async fn response_header_progresses_while_upload_is_blocked() {
+        assert_response_during_upload(false).await;
+    }
+
+    async fn assert_response_during_upload(header_first: bool) {
+        let (upstream, mut origin) = tokio::io::duplex(4096);
+        let mut client = HttpSessionV1::new(Box::new(upstream));
+        let mut request = RequestHeader::build("POST", b"/", None).unwrap();
+        request.insert_header("content-length", "8192").unwrap();
+        client
+            .write_request_header(Box::new(request))
+            .await
+            .unwrap();
+        read_until_head_end(&mut origin).await;
+        let proxy = HttpProxy::new(
+            AbandonmentSignalProxy::default(),
+            Arc::new(ServerConf::default()),
+        );
+        let (tx, mut responses) = mpsc::channel(1);
+        let (requests, rx) = mpsc::channel(1);
+        let state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let exchange = async {
+            let payload = Bytes::from(vec![b'x'; 8192]);
+            let send_payload = async {
+                requests
+                    .send(HttpTask::Body(Some(payload.clone()), true))
+                    .await
+                    .unwrap();
+                drop(requests.reserve().await.unwrap());
+            };
+            tokio::pin!(send_payload);
+            if !header_first {
+                send_payload.as_mut().await;
+                origin
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(responses.recv().await, Some(HttpTask::Header(h, false)) if h.status.as_u16() == 100)
+                );
+            }
+            origin
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(
+                matches!(responses.recv().await, Some(HttpTask::Header(h, false)) if h.status.as_u16() == 200)
+            );
+            if header_first {
+                send_payload.await;
+            }
+            origin.write_all(b"ready").await.unwrap();
+            let Some(HttpTask::Body(Some(reply), true)) = responses.recv().await else {
+                panic!("expected a complete response before the upload finishes");
+            };
+            assert_eq!(reply, "ready");
+            let mut received = vec![0; payload.len()];
+            origin.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+        };
+        let (reuse, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                proxy.proxy_handle_upstream(&mut client, tx, rx, state),
+                exchange
+            )
+        })
+        .await
+        .expect("upload and response stalled");
+        assert!(reuse.unwrap());
+        assert_eq!(client.body_bytes_received(), 5);
+        assert_eq!(client.body_bytes_sent(), 8192);
+    }
+
     async fn read_until_head_end(stream: &mut tokio::io::DuplexStream) {
         use tokio::io::AsyncReadExt;
         let mut head = Vec::new();
@@ -1971,21 +2074,26 @@ mod tests {
     /// 101, and the tunnel stays open.
     #[tokio::test]
     async fn upgrade_tunnel_stays_open_when_request_body_ends_after_101() {
-        assert_upgrade_tunnel_relays_data(None, false).await;
+        assert_upgrade_tunnel_relays_data(None, false, false).await;
     }
 
     /// The end of a bodyless upgrade request's body reaches the upstream half before the 101, and
     /// the tunnel stays open.
     #[tokio::test]
     async fn upgrade_tunnel_stays_open_when_request_body_ends_before_101() {
-        assert_upgrade_tunnel_relays_data(None, true).await;
+        assert_upgrade_tunnel_relays_data(None, true, false).await;
     }
 
     /// The body of an upgrade request reaches the upstream half after it read the 101. The
     /// upstream gets that body before the tunnel data, and the tunnel stays open.
     #[tokio::test]
     async fn upgrade_tunnel_stays_open_when_request_body_is_sent_after_101() {
-        assert_upgrade_tunnel_relays_data(Some(b"body"), false).await;
+        assert_upgrade_tunnel_relays_data(Some(b"body"), false, false).await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_tunnel_reads_while_upstream_write_is_blocked() {
+        assert_upgrade_tunnel_relays_data(None, true, true).await;
     }
 
     /// Drive the upstream half through an upgrade of a request with the body `request_body`, or
@@ -1995,6 +2103,7 @@ mod tests {
     async fn assert_upgrade_tunnel_relays_data(
         request_body: Option<&'static [u8]>,
         request_body_ends_before_101: bool,
+        block_upstream_write: bool,
     ) {
         let (upstream, mut origin) = tokio::io::duplex(4096);
         let mut client_session = HttpSessionV1::new(Box::new(upstream));
@@ -2049,6 +2158,25 @@ mod tests {
             assert_eq!(header.status, 101);
             if !request_body_ends_before_101 {
                 tx_downstream.send(request_body_end()).await.unwrap();
+            }
+
+            if block_upstream_write {
+                // Fill the upstream write buffer before the origin starts reading.
+                // The response must still make progress while that write is pending.
+                let payload = Bytes::from(vec![b'x'; 8192]);
+                tx_downstream
+                    .send(HttpTask::UpgradedBody(Some(payload.clone()), false))
+                    .await
+                    .unwrap();
+                drop(tx_downstream.reserve().await.unwrap());
+                origin.write_all(b"ready").await.unwrap();
+                let Some(HttpTask::UpgradedBody(Some(reply), _)) = rx_upstream.recv().await else {
+                    panic!("expected a response during the pending write");
+                };
+                assert_eq!(reply, "ready");
+                let mut received = vec![0; payload.len()];
+                origin.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, payload);
             }
 
             tx_downstream

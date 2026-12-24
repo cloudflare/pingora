@@ -35,32 +35,17 @@ use crate::protocols::http::HttpTask;
 use crate::protocols::{Digest, SocketAddr, Stream, UniqueID, UniqueIDType};
 use crate::utils::{BufRef, KVRef};
 
-/// The HTTP 1.x client session
-pub struct HttpSession {
+/// Keep the response parser independent of the transport so it can also read
+/// from a split stream while the request writer holds the write half.
+struct ResponseState {
     buf: Bytes,
     /// In-progress response header bytes, kept on the session so cancelled reads can resume.
     response_header_read_buf: BytesMut,
-    pub(crate) underlying_stream: Stream,
     raw_header: Option<BufRef>,
     preread_body: Option<BufRef>,
     body_reader: BodyReader,
-    body_writer: BodyWriter,
-    // timeouts:
-    /// The read timeout, which will be applied to both reading the header and the body.
-    /// The timeout is reset on every read. This is not a timeout on the overall duration of the
-    /// response.
-    pub read_timeout: Option<Duration>,
-    /// The write timeout which will be applied to both writing request header and body.
-    /// The timeout is reset on every write. This is not a timeout on the overall duration of the
-    /// request.
-    pub write_timeout: Option<Duration>,
-    keepalive_timeout: KeepaliveStatus,
-    pub(crate) digest: Box<Digest>,
     response_header: Option<Box<ResponseHeader>>,
     request_written: Option<Box<RequestHeader>>,
-    bytes_sent: usize,
-    /// Total response body payload bytes received from upstream
-    body_recv: usize,
     // Tracks whether upgrade handshake was successfully completed
     upgraded: bool,
     // Tracks whether downstream request body started sending upgraded bytes
@@ -73,6 +58,26 @@ pub struct HttpSession {
     allow_h1_response_invalid_content_length: bool,
     /// Configuration for parsing HTTP/1 response heads.
     response_parser_config: ResponseParserConfig,
+}
+/// The HTTP 1.x client session
+pub struct HttpSession {
+    response: ResponseState,
+    pub(crate) underlying_stream: Stream,
+    body_writer: BodyWriter,
+    // timeouts:
+    /// The read timeout, which will be applied to both reading the header and the body.
+    /// The timeout is reset on every read. This is not a timeout on the overall duration of the
+    /// response.
+    pub read_timeout: Option<Duration>,
+    /// The write timeout which will be applied to both writing request header and body.
+    /// The timeout is reset on every write. This is not a timeout on the overall duration of the
+    /// request.
+    pub write_timeout: Option<Duration>,
+    keepalive_timeout: KeepaliveStatus,
+    pub(crate) digest: Box<Digest>,
+    bytes_sent: usize,
+    /// Total response body payload bytes received from upstream
+    body_recv: usize,
 }
 
 /// HTTP 1.x client session
@@ -87,26 +92,28 @@ impl HttpSession {
             socket_digest: stream.get_socket_digest(),
         });
         HttpSession {
+            response: ResponseState {
+                buf: Bytes::new(), // zero size, will be replaced by parsed header later
+                response_header_read_buf: BytesMut::new(),
+                raw_header: None,
+                preread_body: None,
+                body_reader: BodyReader::new(true),
+                response_header: None,
+                request_written: None,
+                upgraded: false,
+                received_upgrade_req_body: false,
+                close_delimited_resp: false,
+                allow_h1_response_invalid_content_length: false,
+                response_parser_config: ResponseParserConfig::default(),
+            },
             underlying_stream: stream,
-            buf: Bytes::new(), // zero size, will be replaced by parsed header later
-            response_header_read_buf: BytesMut::new(),
-            raw_header: None,
-            preread_body: None,
-            body_reader: BodyReader::new(true),
             body_writer: BodyWriter::new(),
             keepalive_timeout: KeepaliveStatus::Off,
-            response_header: None,
-            request_written: None,
             read_timeout: None,
             write_timeout: None,
             digest,
             bytes_sent: 0,
             body_recv: 0,
-            upgraded: false,
-            received_upgrade_req_body: false,
-            close_delimited_resp: false,
-            allow_h1_response_invalid_content_length: false,
-            response_parser_config: ResponseParserConfig::default(),
         }
     }
 
@@ -158,7 +165,7 @@ impl HttpSession {
             .or_err(WriteError, "flushing request header")?;
 
         // write was successful
-        self.request_written = Some(req);
+        self.response.request_written = Some(req);
         Ok(to_wire.len())
     }
 
@@ -188,10 +195,86 @@ impl HttpSession {
         }
     }
 
+    /// Write request data while forwarding response headers and body data.
+    /// The outer result reports read failures, the inner result reports the write.
+    pub async fn write_body_duplex(
+        &mut self,
+        buf: &[u8],
+        tx: &tokio::sync::mpsc::Sender<HttpTask>,
+        response_done: &mut bool,
+    ) -> Result<Result<Option<usize>>> {
+        if !self.response.should_read_resp_header() && self.is_body_done() {
+            return Ok(self.write_body(buf).await);
+        }
+        let (mut reader, mut writer) = tokio::io::split(&mut self.underlying_stream);
+        let write = async {
+            let op = self.body_writer.write_body(&mut writer, buf);
+            match self.write_timeout {
+                Some(t) => timeout(t, op).await.unwrap_or_else(|_| {
+                    Error::e_explain(WriteTimedout, format!("writing body, timeout: {t:?}"))
+                }),
+                None => op.await,
+            }
+        };
+        tokio::pin!(write);
+        // Keep the same write future across reads. Restarting write_all after
+        // partial progress would duplicate bytes on the wire.
+        let written = loop {
+            let read = async {
+                // Reserve before reading so a completed write can cancel this
+                // branch without losing a response waiting for channel space.
+                let Ok(permit) = tx.reserve().await else {
+                    return Ok(false);
+                };
+                if self.response.should_read_resp_header() {
+                    self.response
+                        .read_response(&mut reader, self.read_timeout)
+                        .await?;
+                    let header = self.response.response_header.clone().expect("just parsed");
+                    *response_done = self.response.body_reader.body_done();
+                    permit.send(HttpTask::Header(header, *response_done));
+                    return Ok(!*response_done);
+                }
+                let op = self.response.body_reader.read_body(&mut reader);
+                let part = match self.read_timeout {
+                    Some(t) => timeout(t, op).await.unwrap_or_else(|_| {
+                        Error::e_explain(ReadTimedout, format!("reading body, timeout: {t:?}"))
+                    }),
+                    None => op.await,
+                }?;
+                let data = part.map(|part| {
+                    let data = Bytes::copy_from_slice(self.response.body_reader.get_body(&part));
+                    self.body_recv = self.body_recv.saturating_add(data.len());
+                    data
+                });
+                self.response.body_reader.release_completed_buf();
+                *response_done = self.response.body_reader.body_done();
+                permit.send(if self.response.upgraded {
+                    HttpTask::UpgradedBody(data, *response_done)
+                } else {
+                    HttpTask::Body(data, *response_done)
+                });
+                Ok::<_, Box<Error>>(!*response_done)
+            };
+            tokio::select! {
+                biased;
+                result = &mut write => break result,
+                progress = read => if !progress? { break write.await; },
+            }
+        };
+        if let Ok(Some(n)) = written {
+            self.bytes_sent += n;
+        }
+        Ok(written)
+    }
+
     fn maybe_force_close_body_reader(&mut self) {
-        if self.upgraded && self.received_upgrade_req_body && !self.body_reader.body_done() {
+        if self.response.upgraded
+            && self.response.received_upgrade_req_body
+            && !self.response.body_reader.body_done()
+        {
             // request is done, reset the response body to close
-            self.body_reader.init_content_length(0, b"");
+            self.response.body_reader.init_content_length(0, b"");
         }
     }
 
@@ -210,6 +293,9 @@ impl HttpSession {
 
     // Validate the response header read. This function must be called after the response header
     // read.
+}
+
+impl ResponseState {
     fn validate_response(&self) -> Result<()> {
         let resp_header = self
             .response_header
@@ -251,7 +337,11 @@ impl HttpSession {
     /// Read the response header from the server
     /// This function can be called multiple times, if the headers received are just informational
     /// headers.
-    pub async fn read_response(&mut self) -> Result<usize> {
+    async fn read_response(
+        &mut self,
+        stream: &mut (impl tokio::io::AsyncRead + Unpin),
+        read_timeout: Option<Duration>,
+    ) -> Result<usize> {
         let mut parse_existing_buffer = true;
 
         if self.response_header_read_buf.is_empty() {
@@ -395,10 +485,8 @@ impl HttpSession {
                 self.response_header_read_buf.reserve(INIT_HEADER_BUF_SIZE);
             }
 
-            let read_fut = self
-                .underlying_stream
-                .read_buf(&mut self.response_header_read_buf);
-            let read_result = match self.read_timeout {
+            let read_fut = stream.read_buf(&mut self.response_header_read_buf);
+            let read_result = match read_timeout {
                 Some(t) => match timeout(t, read_fut).await {
                     Ok(res) => res,
                     Err(_) => {
@@ -444,258 +532,12 @@ impl HttpSession {
         }
     }
 
-    /// Similar to [`Self::read_response()`], read the response header and then return a copy of it.
-    pub async fn read_resp_header_parts(&mut self) -> Result<Box<ResponseHeader>> {
-        self.read_response().await?;
-        // safe to unwrap because it is just read
-        Ok(Box::new(self.resp_header().unwrap().clone()))
-    }
-
-    /// Return a reference of the [`ResponseHeader`] if the response is read
     pub fn resp_header(&self) -> Option<&ResponseHeader> {
         self.response_header.as_deref()
     }
-
-    /// Get the header value for the given header name from the response header
-    /// If there are multiple headers under the same name, the first one will be returned
-    /// Use `self.resp_header().header.get_all(name)` to get all the headers under the same name
-    /// Always return `None` if the response is not read yet.
-    pub fn get_header(&self, name: impl AsHeaderName) -> Option<&HeaderValue> {
-        self.response_header
-            .as_ref()
-            .and_then(|h| h.headers.get(name))
-    }
-
-    /// Get the request header as raw bytes, `b""` when the header doesn't exist or response not read
-    pub fn get_header_bytes(&self, name: impl AsHeaderName) -> &[u8] {
-        self.get_header(name).map_or(b"", |v| v.as_bytes())
-    }
-
-    /// Return the status code of the response if read
     pub fn get_status(&self) -> Option<StatusCode> {
         self.response_header.as_ref().map(|h| h.status)
     }
-
-    async fn do_read_body(&mut self) -> Result<Option<BufRef>> {
-        self.init_body_reader();
-        self.body_reader
-            .read_body(&mut self.underlying_stream)
-            .await
-    }
-
-    /// Read the response body into the internal buffer.
-    /// Return `Ok(Some(ref)) after a successful read.
-    /// Return `Ok(None)` if there is no more body to read.
-    pub async fn read_body_ref(&mut self) -> Result<Option<&[u8]>> {
-        let result = match self.read_timeout {
-            Some(t) => match timeout(t, self.do_read_body()).await {
-                Ok(res) => res,
-                Err(_) => Error::e_explain(ReadTimedout, format!("reading body, timeout: {t:?}")),
-            },
-            None => self.do_read_body().await,
-        };
-
-        result.map(|maybe_body| {
-            maybe_body.map(|body_ref| {
-                let slice = self.body_reader.get_body(&body_ref);
-                self.body_recv = self.body_recv.saturating_add(slice.len());
-                slice
-            })
-        })
-    }
-
-    /// Similar to [`Self::read_body_ref`] but return `Bytes` instead of a slice reference.
-    pub async fn read_body_bytes(&mut self) -> Result<Option<Bytes>> {
-        let read = self.read_body_ref().await?;
-        let bytes = read.map(Bytes::copy_from_slice);
-        self.body_reader.release_completed_buf();
-        Ok(bytes)
-    }
-
-    /// Upstream response body bytes received (payload only; excludes headers/framing).
-    pub fn body_bytes_received(&self) -> usize {
-        self.body_recv
-    }
-
-    /// Request body bytes written to the upstream (payload only; excludes headers/framing).
-    ///
-    /// Counts what the body writer accepted, not what the caller offered, so it can be
-    /// compared against the request `Content-Length` to detect a truncated request body.
-    pub fn body_bytes_sent(&self) -> usize {
-        self.bytes_sent
-    }
-
-    /// Whether there is no more body to read.
-    pub fn is_body_done(&mut self) -> bool {
-        self.init_body_reader();
-        self.body_reader.body_done()
-    }
-
-    pub fn set_allow_h1_response_invalid_content_length(&mut self, allow: bool) {
-        self.allow_h1_response_invalid_content_length = allow;
-    }
-
-    /// Set the maximum number of fields accepted in a response head.
-    pub fn set_header_count_limit(&mut self, limit: HeaderLimit) {
-        self.response_parser_config.header_limit = limit;
-    }
-
-    /// Set the HTTP/1 response parser configuration.
-    pub fn set_response_parser_config(&mut self, config: ResponseParserConfig) {
-        self.response_parser_config = config;
-    }
-
-    pub(super) fn get_headers_raw(&self) -> &[u8] {
-        // TODO: these get_*() could panic. handle them better
-        self.raw_header.as_ref().unwrap().get(&self.buf[..])
-    }
-
-    /// Get the raw response header bytes
-    pub fn get_headers_raw_bytes(&self) -> Bytes {
-        self.raw_header.as_ref().unwrap().get_bytes(&self.buf)
-    }
-
-    fn set_keepalive(&mut self, seconds: Option<u64>) {
-        match seconds {
-            Some(sec) => {
-                if sec > 0 {
-                    self.keepalive_timeout = KeepaliveStatus::Timeout(Duration::from_secs(sec));
-                } else {
-                    self.keepalive_timeout = KeepaliveStatus::Infinite;
-                }
-            }
-            None => {
-                self.keepalive_timeout = KeepaliveStatus::Off;
-            }
-        }
-    }
-
-    /// Apply keepalive settings according to the server's response
-    /// For HTTP 1.1, assume keepalive as long as there is no `Connection: Close` request header.
-    /// For HTTP 1.0, only keepalive if there is an explicit header `Connection: keep-alive`.
-    pub fn respect_keepalive(&mut self) {
-        if self.upgraded || self.get_status() == Some(StatusCode::SWITCHING_PROTOCOLS) {
-            // make sure the connection is closed at the end when 101/upgrade is used
-            self.set_keepalive(None);
-            return;
-        }
-        if self.body_reader.need_init() || self.close_delimited_resp {
-            // Defense-in-depth: response body close-delimited (or no body interpretation
-            // upon reuse check)
-            // explicitly disable reuse
-            self.set_keepalive(None);
-            return;
-        }
-        if self.body_reader.has_bytes_overread() {
-            // if more bytes sent than expected, there are likely more bytes coming
-            // so don't reuse this connection
-            self.set_keepalive(None);
-            return;
-        }
-
-        // Per [RFC 9112 Section 6.1-16](https://datatracker.ietf.org/doc/html/rfc9112#section-6.1-16),
-        // if Transfer-Encoding is received in HTTP/1.0 response, connection MUST be closed after processing.
-        if self.resp_header().map(|h| h.version) == Some(Version::HTTP_10)
-            && self
-                .resp_header()
-                .and_then(|h| h.headers.get(header::TRANSFER_ENCODING))
-                .is_some()
-        {
-            self.set_keepalive(None);
-            return;
-        }
-        if let Some(keepalive) = self.is_connection_keepalive() {
-            if keepalive {
-                let (timeout, _max_use) = self.get_keepalive_values();
-                // TODO: respect max_use
-                match timeout {
-                    Some(d) => self.set_keepalive(Some(d)),
-                    None => self.set_keepalive(Some(0)), // infinite
-                }
-            } else {
-                self.set_keepalive(None);
-            }
-        } else if self.resp_header().map(|h| h.version) == Some(Version::HTTP_11) {
-            self.set_keepalive(Some(0)); // on by default for http 1.1
-        } else {
-            self.set_keepalive(None); // off by default for http 1.0
-        }
-    }
-
-    // Whether this session will be kept alive
-    pub fn will_keepalive(&self) -> bool {
-        !matches!(self.keepalive_timeout, KeepaliveStatus::Off)
-    }
-
-    fn is_connection_keepalive(&self) -> Option<bool> {
-        let request_keepalive = self
-            .request_written
-            .as_ref()
-            .and_then(|req| is_buf_keepalive(req.headers.get(header::CONNECTION)));
-
-        match request_keepalive {
-            // ignore what the server sends if request disables keepalive explicitly
-            Some(false) => Some(false),
-            _ => is_buf_keepalive(self.get_header(header::CONNECTION)),
-        }
-    }
-
-    /// `Keep-Alive: timeout=5, max=1000` => 5, 1000
-    /// This is defined in the below spec, this not part of any RFC, so
-    /// it's behavior is different on different platforms.
-    /// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Keep-Alive
-    fn get_keepalive_values(&self) -> (Option<u64>, Option<usize>) {
-        let Some(keep_alive_header) = self.get_header("Keep-Alive") else {
-            return (None, None);
-        };
-
-        let Ok(header_value) = str::from_utf8(keep_alive_header.as_bytes()) else {
-            return (None, None);
-        };
-
-        let mut timeout = None;
-        let mut max = None;
-
-        for param in header_value.split(',') {
-            let parts = param.split_once('=').map(|(k, v)| (k.trim(), v));
-            match parts {
-                Some(("timeout", timeout_value)) => timeout = timeout_value.trim().parse().ok(),
-                Some(("max", max_value)) => max = max_value.trim().parse().ok(),
-                _ => {}
-            }
-        }
-
-        (timeout, max)
-    }
-
-    /// Close the connection abruptly. This allows to signal the server that the connection is closed
-    /// before dropping [`HttpSession`]
-    pub async fn shutdown(&mut self) {
-        let _ = self.underlying_stream.shutdown().await;
-    }
-
-    /// Consume `self`, if the connection can be reused, the underlying stream will be returned.
-    /// The returned connection can be kept in a connection pool so that next time the same
-    /// server is being contacted. A new client session can be created via [`Self::new()`].
-    /// If the connection cannot be reused, the underlying stream will be closed and `None` will be
-    /// returned.
-    pub async fn reuse(mut self) -> Option<Stream> {
-        if !self.body_reader.body_complete() || self.body_reader.has_bytes_overread() {
-            self.set_keepalive(None);
-        }
-
-        // TODO: this function is unnecessarily slow for keepalive case
-        // because that case does not need async
-        match self.keepalive_timeout {
-            KeepaliveStatus::Off => {
-                debug!("HTTP shutdown connection");
-                self.shutdown().await;
-                None
-            }
-            _ => Some(self.underlying_stream),
-        }
-    }
-
     fn init_body_reader(&mut self) {
         if self.body_reader.need_init() {
             // follow https://datatracker.ietf.org/doc/html/rfc9112#section-6.3
@@ -763,20 +605,6 @@ impl HttpSession {
     /// Was this request successfully turned into an upgraded connection?
     ///
     /// Both the request had to have been an `Upgrade` request
-    /// and the response had to have been a `101 Switching Protocols`.
-    pub fn was_upgraded(&self) -> bool {
-        self.upgraded
-    }
-
-    /// If upgraded but not yet converted, then body writer will be
-    /// converted to http1.0 mode (pass through bytes as-is).
-    pub fn maybe_upgrade_body_writer(&mut self) {
-        if self.was_upgraded() {
-            self.received_upgrade_req_body = true;
-            self.body_writer.convert_to_close_delimited();
-        }
-    }
-
     fn get_content_length(&self) -> Result<Option<usize>> {
         match self.resp_header() {
             Some(h) => content_length_for_framing(&h.headers),
@@ -788,6 +616,310 @@ impl HttpSession {
         self.resp_header()
             .map(|h| is_chunked_encoding_from_headers(&h.headers))
             .unwrap_or(false)
+    }
+
+    // should (continue to) try to read response header or start reading response body
+    fn should_read_resp_header(&self) -> bool {
+        match self.get_status().map(|s| s.as_u16()) {
+            Some(101) => false,      // switching protocol successful, no more header to read
+            Some(100..=199) => true, // only informational header read
+            Some(_) => false,
+            None => true, // no response code, no header read yet
+        }
+    }
+}
+
+impl HttpSession {
+    /// Read the response header from the server
+    /// This function can be called multiple times, if the headers received are just informational
+    /// headers.
+    pub async fn read_response(&mut self) -> Result<usize> {
+        self.response
+            .read_response(&mut self.underlying_stream, self.read_timeout)
+            .await
+    }
+    /// Similar to [`Self::read_response()`], read the response header and then return a copy of it.
+    pub async fn read_resp_header_parts(&mut self) -> Result<Box<ResponseHeader>> {
+        self.read_response().await?;
+        // safe to unwrap because it is just read
+        Ok(Box::new(self.resp_header().unwrap().clone()))
+    }
+
+    /// Return a reference of the [`ResponseHeader`] if the response is read
+    pub fn resp_header(&self) -> Option<&ResponseHeader> {
+        self.response.resp_header()
+    }
+
+    /// Get the header value for the given header name from the response header
+    /// If there are multiple headers under the same name, the first one will be returned
+    /// Use `self.resp_header().header.get_all(name)` to get all the headers under the same name
+    /// Always return `None` if the response is not read yet.
+    pub fn get_header(&self, name: impl AsHeaderName) -> Option<&HeaderValue> {
+        self.response
+            .response_header
+            .as_ref()
+            .and_then(|h| h.headers.get(name))
+    }
+
+    /// Get the request header as raw bytes, `b""` when the header doesn't exist or response not read
+    pub fn get_header_bytes(&self, name: impl AsHeaderName) -> &[u8] {
+        self.get_header(name).map_or(b"", |v| v.as_bytes())
+    }
+
+    /// Return the status code of the response if read
+    pub fn get_status(&self) -> Option<StatusCode> {
+        self.response.get_status()
+    }
+
+    async fn do_read_body(&mut self) -> Result<Option<BufRef>> {
+        self.response.init_body_reader();
+        self.response
+            .body_reader
+            .read_body(&mut self.underlying_stream)
+            .await
+    }
+
+    /// Read the response body into the internal buffer.
+    /// Return `Ok(Some(ref)) after a successful read.
+    /// Return `Ok(None)` if there is no more body to read.
+    pub async fn read_body_ref(&mut self) -> Result<Option<&[u8]>> {
+        let result = match self.read_timeout {
+            Some(t) => match timeout(t, self.do_read_body()).await {
+                Ok(res) => res,
+                Err(_) => Error::e_explain(ReadTimedout, format!("reading body, timeout: {t:?}")),
+            },
+            None => self.do_read_body().await,
+        };
+
+        result.map(|maybe_body| {
+            maybe_body.map(|body_ref| {
+                let slice = self.response.body_reader.get_body(&body_ref);
+                self.body_recv = self.body_recv.saturating_add(slice.len());
+                slice
+            })
+        })
+    }
+
+    /// Similar to [`Self::read_body_ref`] but return `Bytes` instead of a slice reference.
+    pub async fn read_body_bytes(&mut self) -> Result<Option<Bytes>> {
+        let read = self.read_body_ref().await?;
+        let bytes = read.map(Bytes::copy_from_slice);
+        self.response.body_reader.release_completed_buf();
+        Ok(bytes)
+    }
+
+    /// Upstream response body bytes received (payload only; excludes headers/framing).
+    pub fn body_bytes_received(&self) -> usize {
+        self.body_recv
+    }
+
+    /// Request body bytes written to the upstream (payload only; excludes headers/framing).
+    ///
+    /// Counts what the body writer accepted, not what the caller offered, so it can be
+    /// compared against the request `Content-Length` to detect a truncated request body.
+    pub fn body_bytes_sent(&self) -> usize {
+        self.bytes_sent
+    }
+
+    /// Whether there is no more body to read.
+    pub fn is_body_done(&mut self) -> bool {
+        self.response.init_body_reader();
+        self.response.body_reader.body_done()
+    }
+
+    pub fn set_allow_h1_response_invalid_content_length(&mut self, allow: bool) {
+        self.response.allow_h1_response_invalid_content_length = allow;
+    }
+
+    /// Set the maximum number of fields accepted in a response head.
+    pub fn set_header_count_limit(&mut self, limit: HeaderLimit) {
+        self.response.response_parser_config.header_limit = limit;
+    }
+
+    /// Set the HTTP/1 response parser configuration.
+    pub fn set_response_parser_config(&mut self, config: ResponseParserConfig) {
+        self.response.response_parser_config = config;
+    }
+
+    pub(super) fn get_headers_raw(&self) -> &[u8] {
+        // TODO: these get_*() could panic. handle them better
+        self.response
+            .raw_header
+            .as_ref()
+            .unwrap()
+            .get(&self.response.buf[..])
+    }
+
+    /// Get the raw response header bytes
+    pub fn get_headers_raw_bytes(&self) -> Bytes {
+        self.response
+            .raw_header
+            .as_ref()
+            .unwrap()
+            .get_bytes(&self.response.buf)
+    }
+
+    fn set_keepalive(&mut self, seconds: Option<u64>) {
+        match seconds {
+            Some(sec) => {
+                if sec > 0 {
+                    self.keepalive_timeout = KeepaliveStatus::Timeout(Duration::from_secs(sec));
+                } else {
+                    self.keepalive_timeout = KeepaliveStatus::Infinite;
+                }
+            }
+            None => {
+                self.keepalive_timeout = KeepaliveStatus::Off;
+            }
+        }
+    }
+
+    /// Apply keepalive settings according to the server's response
+    /// For HTTP 1.1, assume keepalive as long as there is no `Connection: Close` request header.
+    /// For HTTP 1.0, only keepalive if there is an explicit header `Connection: keep-alive`.
+    pub fn respect_keepalive(&mut self) {
+        if self.response.upgraded || self.get_status() == Some(StatusCode::SWITCHING_PROTOCOLS) {
+            // make sure the connection is closed at the end when 101/upgrade is used
+            self.set_keepalive(None);
+            return;
+        }
+        if self.response.body_reader.need_init() || self.response.close_delimited_resp {
+            // Defense-in-depth: response body close-delimited (or no body interpretation
+            // upon reuse check)
+            // explicitly disable reuse
+            self.set_keepalive(None);
+            return;
+        }
+        if self.response.body_reader.has_bytes_overread() {
+            // if more bytes sent than expected, there are likely more bytes coming
+            // so don't reuse this connection
+            self.set_keepalive(None);
+            return;
+        }
+
+        // Per [RFC 9112 Section 6.1-16](https://datatracker.ietf.org/doc/html/rfc9112#section-6.1-16),
+        // if Transfer-Encoding is received in HTTP/1.0 response, connection MUST be closed after processing.
+        if self.resp_header().map(|h| h.version) == Some(Version::HTTP_10)
+            && self
+                .resp_header()
+                .and_then(|h| h.headers.get(header::TRANSFER_ENCODING))
+                .is_some()
+        {
+            self.set_keepalive(None);
+            return;
+        }
+        if let Some(keepalive) = self.is_connection_keepalive() {
+            if keepalive {
+                let (timeout, _max_use) = self.get_keepalive_values();
+                // TODO: respect max_use
+                match timeout {
+                    Some(d) => self.set_keepalive(Some(d)),
+                    None => self.set_keepalive(Some(0)), // infinite
+                }
+            } else {
+                self.set_keepalive(None);
+            }
+        } else if self.resp_header().map(|h| h.version) == Some(Version::HTTP_11) {
+            self.set_keepalive(Some(0)); // on by default for http 1.1
+        } else {
+            self.set_keepalive(None); // off by default for http 1.0
+        }
+    }
+
+    // Whether this session will be kept alive
+    pub fn will_keepalive(&self) -> bool {
+        !matches!(self.keepalive_timeout, KeepaliveStatus::Off)
+    }
+
+    fn is_connection_keepalive(&self) -> Option<bool> {
+        let request_keepalive = self
+            .response
+            .request_written
+            .as_ref()
+            .and_then(|req| is_buf_keepalive(req.headers.get(header::CONNECTION)));
+
+        match request_keepalive {
+            // ignore what the server sends if request disables keepalive explicitly
+            Some(false) => Some(false),
+            _ => is_buf_keepalive(self.get_header(header::CONNECTION)),
+        }
+    }
+
+    /// `Keep-Alive: timeout=5, max=1000` => 5, 1000
+    /// This is defined in the below spec, this not part of any RFC, so
+    /// it's behavior is different on different platforms.
+    /// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Keep-Alive
+    fn get_keepalive_values(&self) -> (Option<u64>, Option<usize>) {
+        let Some(keep_alive_header) = self.get_header("Keep-Alive") else {
+            return (None, None);
+        };
+
+        let Ok(header_value) = str::from_utf8(keep_alive_header.as_bytes()) else {
+            return (None, None);
+        };
+
+        let mut timeout = None;
+        let mut max = None;
+
+        for param in header_value.split(',') {
+            let parts = param.split_once('=').map(|(k, v)| (k.trim(), v));
+            match parts {
+                Some(("timeout", timeout_value)) => timeout = timeout_value.trim().parse().ok(),
+                Some(("max", max_value)) => max = max_value.trim().parse().ok(),
+                _ => {}
+            }
+        }
+
+        (timeout, max)
+    }
+
+    /// Close the connection abruptly. This allows to signal the server that the connection is closed
+    /// before dropping [`HttpSession`]
+    pub async fn shutdown(&mut self) {
+        let _ = self.underlying_stream.shutdown().await;
+    }
+
+    /// Consume `self`, if the connection can be reused, the underlying stream will be returned.
+    /// The returned connection can be kept in a connection pool so that next time the same
+    /// server is being contacted. A new client session can be created via [`Self::new()`].
+    /// If the connection cannot be reused, the underlying stream will be closed and `None` will be
+    /// returned.
+    pub async fn reuse(mut self) -> Option<Stream> {
+        if !self.response.body_reader.body_complete()
+            || self.response.body_reader.has_bytes_overread()
+        {
+            self.set_keepalive(None);
+        }
+
+        // TODO: this function is unnecessarily slow for keepalive case
+        // because that case does not need async
+        match self.keepalive_timeout {
+            KeepaliveStatus::Off => {
+                debug!("HTTP shutdown connection");
+                self.shutdown().await;
+                None
+            }
+            _ => Some(self.underlying_stream),
+        }
+    }
+
+    /// Whether this request is for upgrade
+    pub fn is_upgrade_req(&self) -> bool {
+        self.response.is_upgrade_req()
+    }
+
+    /// and the response had to have been a `101 Switching Protocols`.
+    pub fn was_upgraded(&self) -> bool {
+        self.response.upgraded
+    }
+
+    /// If upgraded but not yet converted, then body writer will be
+    /// converted to http1.0 mode (pass through bytes as-is).
+    pub fn maybe_upgrade_body_writer(&mut self) {
+        if self.was_upgraded() {
+            self.response.received_upgrade_req_body = true;
+            self.body_writer.convert_to_close_delimited();
+        }
     }
 
     fn init_req_body_writer(&mut self, header: &RequestHeader) {
@@ -820,18 +952,8 @@ impl HttpSession {
         }
     }
 
-    // should (continue to) try to read response header or start reading response body
-    fn should_read_resp_header(&self) -> bool {
-        match self.get_status().map(|s| s.as_u16()) {
-            Some(101) => false,      // switching protocol successful, no more header to read
-            Some(100..=199) => true, // only informational header read
-            Some(_) => false,
-            None => true, // no response code, no header read yet
-        }
-    }
-
     pub async fn read_response_task(&mut self) -> Result<HttpTask> {
-        if self.should_read_resp_header() {
+        if self.response.should_read_resp_header() {
             let resp_header = self.read_resp_header_parts().await?;
             let end_of_body = self.is_body_done();
             debug!("Response header: {resp_header:?}");
@@ -852,8 +974,11 @@ impl HttpSession {
                 "Response body: {} bytes, end: {end_of_body}",
                 body.as_ref().map_or(0, |b| b.len())
             );
-            trace!("Response body: {body:?}, upgraded: {}", self.upgraded);
-            if self.upgraded {
+            trace!(
+                "Response body: {body:?}, upgraded: {}",
+                self.response.upgraded
+            );
+            if self.response.upgraded {
                 Ok(HttpTask::UpgradedBody(body, end_of_body))
             } else {
                 Ok(HttpTask::Body(body, end_of_body))
@@ -991,15 +1116,15 @@ mod tests_stream {
             session.read_response().await.unwrap();
             if copied {
                 let body = session.read_body_bytes().await.unwrap().unwrap();
-                assert!(session.body_reader.body_buf.is_none());
+                assert!(session.response.body_reader.body_buf.is_none());
                 drop(session);
                 assert_eq!(body, b"abc"[..]);
             } else {
                 let body = session.read_body_ref().await.unwrap().unwrap();
                 assert_eq!(body, b"abc");
-                assert!(session.body_reader.body_buf.is_some());
+                assert!(session.response.body_reader.body_buf.is_some());
                 assert!(session.read_body_ref().await.unwrap().is_none());
-                assert!(session.body_reader.body_buf.is_none());
+                assert!(session.response.body_reader.body_buf.is_none());
             }
         }
     }
@@ -1083,12 +1208,15 @@ mod tests_stream {
         let res = http_stream.read_body_ref().await.unwrap();
         assert_eq!(res.unwrap(), input_body);
         assert_eq!(
-            http_stream.body_reader.body_state,
+            http_stream.response.body_reader.body_state,
             ParseState::UntilClose(3)
         );
         let res = http_stream.read_body_ref().await.unwrap();
         assert_eq!(res, None);
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(3));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(3)
+        );
     }
 
     #[tokio::test]
@@ -1253,10 +1381,16 @@ mod tests_stream {
         assert_eq!(input_header.len() + input_header2.len(), res.unwrap());
         let res = http_stream.read_body_ref().await.unwrap();
         assert_eq!(res.unwrap(), &input_body[..2]);
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(2));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(2)
+        );
         let res = http_stream.read_body_ref().await.unwrap();
         assert_eq!(res, None);
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(2));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(2)
+        );
         http_stream.respect_keepalive();
         assert!(!http_stream.will_keepalive());
     }
@@ -1444,8 +1578,8 @@ mod tests_stream {
         let err = http_stream.read_response_task().await.unwrap_err();
 
         assert_eq!(err.etype(), &ErrorType::InvalidHTTPHeader);
-        assert!(http_stream.response_header_read_buf.is_empty());
-        assert!(http_stream.preread_body.is_none());
+        assert!(http_stream.response.response_header_read_buf.is_empty());
+        assert!(http_stream.response.preread_body.is_none());
     }
 
     #[tokio::test]
@@ -1518,12 +1652,15 @@ mod tests_stream {
         let body = http_stream.read_body_ref().await.unwrap().unwrap();
         assert_eq!(body, input_body);
         assert_eq!(
-            http_stream.body_reader.body_state,
+            http_stream.response.body_reader.body_state,
             ParseState::UntilClose(3)
         );
         let body = http_stream.read_body_ref().await.unwrap();
         assert!(body.is_none());
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(3));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(3)
+        );
     }
 
     #[tokio::test]
@@ -1587,7 +1724,10 @@ mod tests_stream {
         assert!(res.is_ok());
         let body = http_stream.read_body_ref().await.unwrap().unwrap();
         assert_eq!(body, input_body);
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(3));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(3)
+        );
         let body = http_stream.read_body_ref().await.unwrap();
         assert!(body.is_none());
     }
@@ -1939,7 +2079,10 @@ mod tests_stream {
             }
         }
 
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(13));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(13)
+        );
 
         // Keepalive should be enabled for properly-framed HTTP/1.1
         http_stream.respect_keepalive();
@@ -1987,7 +2130,7 @@ mod tests_stream {
         }
         // changed body mode
         assert_eq!(
-            http_stream.body_reader.body_state,
+            http_stream.response.body_reader.body_state,
             ParseState::UntilClose(0)
         );
         // request writer will be explicitly initialized in a separate call
@@ -2050,7 +2193,7 @@ mod tests_stream {
         }
         // changed body mode
         assert_eq!(
-            http_stream.body_reader.body_state,
+            http_stream.response.body_reader.body_state,
             ParseState::UntilClose(0)
         );
         // request writer will be explicitly initialized in a separate call
@@ -2118,7 +2261,7 @@ mod tests_stream {
         }
         // changed body mode
         assert_eq!(
-            http_stream.body_reader.body_state,
+            http_stream.response.body_reader.body_state,
             ParseState::UntilClose(0)
         );
 
@@ -2465,7 +2608,7 @@ hello\r\n\
         assert!(matches!(task, HttpTask::Header(_, false)));
         assert!(http_stream.read_response_task().await.is_err());
         assert!(http_stream.is_body_done());
-        assert!(!http_stream.body_reader.body_complete());
+        assert!(!http_stream.response.body_reader.body_complete());
 
         http_stream.respect_keepalive();
         assert!(http_stream.will_keepalive());
@@ -2484,8 +2627,8 @@ hello\r\n\
         assert!(http_stream.will_keepalive());
 
         while http_stream.read_body_bytes().await.unwrap().is_some() {}
-        assert!(http_stream.body_reader.body_complete());
-        assert!(http_stream.body_reader.has_bytes_overread());
+        assert!(http_stream.response.body_reader.body_complete());
+        assert!(http_stream.response.body_reader.has_bytes_overread());
         assert!(http_stream.reuse().await.is_none());
     }
 
@@ -2507,7 +2650,7 @@ hello\r\n\
         http_stream.read_response().await.unwrap();
 
         // Should correctly identify chunked encoding from last header
-        assert!(http_stream.is_chunked_encoding());
+        assert!(http_stream.response.is_chunked_encoding());
 
         // Verify body can be read correctly
         let body = http_stream.read_body_bytes().await.unwrap();
@@ -2531,7 +2674,7 @@ hello";
         http_stream.read_response().await.unwrap();
 
         // Should NOT be chunked - identity is final encoding
-        assert!(!http_stream.is_chunked_encoding());
+        assert!(!http_stream.response.is_chunked_encoding());
     }
 
     #[test]
@@ -2541,7 +2684,7 @@ hello";
         let http_stream = HttpSession::new(Box::new(mock_io));
 
         // Should return false when no response header exists yet
-        assert!(!http_stream.is_chunked_encoding());
+        assert!(!http_stream.response.is_chunked_encoding());
     }
 
     #[tokio::test]
@@ -2622,7 +2765,7 @@ hello";
 
         // Body reader should be in UntilClose mode (close-delimited response)
         assert_eq!(
-            http_stream.body_reader.body_state,
+            http_stream.response.body_reader.body_state,
             ParseState::UntilClose(3)
         );
 
@@ -2630,7 +2773,10 @@ hello";
         assert!(res2.is_none()); // EOF
 
         // Body should now be Complete
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(3));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(3)
+        );
 
         http_stream.respect_keepalive();
         assert!(!http_stream.will_keepalive());
@@ -2683,7 +2829,10 @@ hello";
         }
 
         // Body reader should be Complete(0) for HEAD
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(0));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(0)
+        );
     }
 
     #[tokio::test]
@@ -2741,7 +2890,10 @@ hello";
             }
         }
 
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(0));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(0)
+        );
     }
 
     #[tokio::test]
@@ -2771,7 +2923,10 @@ hello";
             }
         }
 
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(0));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(0)
+        );
 
         // Keepalive should work for a properly-framed HEAD response
         http_stream.respect_keepalive();
@@ -2819,7 +2974,10 @@ hello";
             _ => panic!("task should be final header"),
         }
 
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(0));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(0)
+        );
 
         // Keepalive must still work after the 100 + 200 sequence
         http_stream.respect_keepalive();
@@ -2851,7 +3009,10 @@ hello";
             _ => panic!("task should be header"),
         }
 
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(0));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(0)
+        );
     }
 
     #[tokio::test]
@@ -2879,7 +3040,10 @@ hello";
             _ => panic!("task should be header"),
         }
 
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(0));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(0)
+        );
     }
 
     #[tokio::test]
@@ -2910,7 +3074,10 @@ hello";
             _ => panic!("task should be header"),
         }
 
-        assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(0));
+        assert_eq!(
+            http_stream.response.body_reader.body_state,
+            ParseState::Complete(0)
+        );
     }
 
     #[tokio::test]
