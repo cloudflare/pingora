@@ -31,8 +31,14 @@ async fn reserve_and_send(
     end: bool,
     upload: bool,
 ) -> Result<()> {
-    // reserve remaining bytes then wait
-    writer.reserve_capacity(remaining.len());
+    // Reserve one default HTTP/2 frame per upload write. A larger grant can
+    // otherwise be split by h2 into a full frame and a tiny trailing frame.
+    let target = if upload {
+        remaining.len().min(16 * 1024)
+    } else {
+        remaining.len()
+    };
+    writer.reserve_capacity(target);
     let res = std::future::poll_fn(|cx| writer.poll_capacity(cx)).await;
 
     match res {
@@ -44,8 +50,7 @@ async fn reserve_and_send(
             // Bound the wait because a peer may need this DATA before it
             // grants more credit. Keep the same deadline across updates.
             // Even a large grant can leave a tiny tail (e.g. 16383 of 16384).
-            let target = remaining_size.min(16 * 1024);
-            let n = if upload && n < target && (n < 1024 || remaining_size - n < 1024) {
+            let n = if upload && n < target {
                 let deadline = tokio::time::sleep(Duration::from_millis(1));
                 tokio::pin!(deadline);
                 loop {
@@ -149,16 +154,17 @@ mod test {
 
     #[tokio::test]
     async fn coalesce_small_upload_credit() {
-        check_upload_credit(true, 1).await;
-        check_upload_credit(true, 16383).await;
+        check_upload_credit(true, 1, 16384).await;
+        check_upload_credit(true, 16383, 16384).await;
+        check_upload_credit(true, 16383, 32768).await;
     }
 
     #[tokio::test]
     async fn use_small_credit_when_peer_waits_for_data() {
-        check_upload_credit(false, 1).await;
+        check_upload_credit(false, 1, 16384).await;
     }
 
-    async fn check_upload_credit(update_first: bool, initial: u32) {
+    async fn check_upload_credit(update_first: bool, initial: u32, size: usize) {
         let (client, mut server) = duplex(65536);
         let (mut sender, connection) = h2::client::handshake(client).await.unwrap();
         tokio::spawn(connection);
@@ -175,7 +181,7 @@ mod test {
         let (_response, mut writer) = sender.send_request(request, false).unwrap();
         while !matches!(server.next().await.unwrap().unwrap(), Frame::Headers(_)) {}
 
-        let data = Bytes::from(vec![42; 16384]);
+        let data = Bytes::from(vec![42; size]);
         let write = super::write_body_inner(&mut writer, data.clone(), true, None, true);
         tokio::pin!(write);
         assert!(futures::poll!(&mut write).is_pending());
@@ -196,12 +202,23 @@ mod test {
         }
         // The PING acknowledgment confirms that the driver has seen the update.
         server
-            .send(WindowUpdate::new(1.into(), 16384 - initial).into())
+            .send(WindowUpdate::new(1.into(), size as u32 - initial).into())
             .await
             .unwrap();
         server.send(Ping::new(*b"progress").into()).await.unwrap();
         assert!(matches!(server.next().await.unwrap().unwrap(), Frame::Ping(p) if p.is_ack()));
-        write.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .unwrap()
+            .unwrap();
+        if size > 16384 {
+            let Frame::Data(first) = server.next().await.unwrap().unwrap() else {
+                panic!("expected DATA")
+            };
+            assert_eq!(first.payload().len(), 16384);
+            assert!(!first.is_end_stream());
+            received.extend_from_slice(first.payload());
+        }
         let Frame::Data(frame) = server.next().await.unwrap().unwrap() else {
             panic!("expected DATA")
         };
