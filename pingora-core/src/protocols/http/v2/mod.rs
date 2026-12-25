@@ -29,6 +29,7 @@ async fn reserve_and_send(
     writer: &mut SendStream<Bytes>,
     remaining: &mut Bytes,
     end: bool,
+    upload: bool,
 ) -> Result<()> {
     // reserve remaining bytes then wait
     writer.reserve_capacity(remaining.len());
@@ -39,6 +40,21 @@ async fn reserve_and_send(
         Some(ready) => {
             let n = ready.or_err(H2Error, "while waiting for capacity")?;
             let remaining_size = remaining.len();
+            // A tiny grant can turn into a series of tiny DATA frames as the
+            // peer returns the same credit. Give the connection driver one
+            // turn to process more WINDOW_UPDATEs. Never require another
+            // update: a small-window peer may be waiting for this DATA.
+            let n = if upload && n < 1024 && n < remaining_size {
+                tokio::task::yield_now().await;
+                let available = writer.capacity();
+                if available == 0 {
+                    // A SETTINGS update may have withdrawn the grant.
+                    return Ok(());
+                }
+                available
+            } else {
+                n
+            };
             let data_to_send = remaining.split_to(std::cmp::min(remaining_size, n));
             writer
                 .send_data(data_to_send, remaining.is_empty() && end)
@@ -55,6 +71,16 @@ pub async fn write_body(
     end: bool,
     write_timeout: Option<Duration>,
 ) -> Result<()> {
+    write_body_inner(writer, data, end, write_timeout, false).await
+}
+
+async fn write_body_inner(
+    writer: &mut SendStream<Bytes>,
+    data: Bytes,
+    end: bool,
+    write_timeout: Option<Duration>,
+    upload: bool,
+) -> Result<()> {
     let mut remaining = data;
 
     // Cannot poll 0 capacity, so send it directly.
@@ -67,15 +93,17 @@ pub async fn write_body(
 
     loop {
         match write_timeout {
-            Some(t) => match timeout(t, reserve_and_send(writer, &mut remaining, end)).await {
-                Ok(res) => res?,
-                Err(_) => Error::e_explain(
-                    WriteTimedout,
-                    format!("while writing h2 request body, timeout: {t:?}"),
-                )?,
-            },
+            Some(t) => {
+                match timeout(t, reserve_and_send(writer, &mut remaining, end, upload)).await {
+                    Ok(res) => res?,
+                    Err(_) => Error::e_explain(
+                        WriteTimedout,
+                        format!("while writing h2 request body, timeout: {t:?}"),
+                    )?,
+                }
+            }
             None => {
-                reserve_and_send(writer, &mut remaining, end).await?;
+                reserve_and_send(writer, &mut remaining, end, upload).await?;
             }
         }
         if remaining.is_empty() {
@@ -103,6 +131,70 @@ mod test {
         http::v2::server::{self, handshake, H2Accept, HttpSession},
         Digest,
     };
+
+    #[tokio::test]
+    async fn coalesce_small_upload_credit() {
+        check_upload_credit(true).await;
+    }
+
+    #[tokio::test]
+    async fn use_small_credit_when_peer_waits_for_data() {
+        check_upload_credit(false).await;
+    }
+
+    async fn check_upload_credit(update_first: bool) {
+        let (client, mut server) = duplex(65536);
+        let (mut sender, connection) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(connection);
+        server.read_exact(&mut [0u8; 24]).await.unwrap();
+        let mut server: h2::Codec<DuplexStream, Bytes> = h2::Codec::new(server);
+        let mut settings = Settings::default();
+        settings.set_initial_window_size(Some(1));
+        server.send(settings.into()).await.unwrap();
+        server.send(Settings::ack().into()).await.unwrap();
+        while !matches!(server.next().await.unwrap().unwrap(), Frame::Settings(s) if s.is_ack()) {}
+        let request = http::Request::post("https://example.com/")
+            .body(())
+            .unwrap();
+        let (_response, mut writer) = sender.send_request(request, false).unwrap();
+        while !matches!(server.next().await.unwrap().unwrap(), Frame::Headers(_)) {}
+
+        let data = Bytes::from(vec![42; 4096]);
+        let write = super::write_body_inner(&mut writer, data.clone(), true, None, true);
+        tokio::pin!(write);
+        assert!(futures::poll!(&mut write).is_pending());
+        let mut received = Vec::new();
+        if !update_first {
+            // The peer will only grant more credit after receiving the first byte.
+            assert!(futures::poll!(&mut write).is_pending());
+            let Frame::Data(frame) = tokio::time::timeout(Duration::from_secs(2), server.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected DATA")
+            };
+            assert!(!frame.is_end_stream());
+            assert_eq!(frame.payload().len(), 1);
+            received.extend_from_slice(frame.payload());
+        }
+        // The PING acknowledgment confirms that the driver has seen the update.
+        server
+            .send(WindowUpdate::new(1.into(), 4095).into())
+            .await
+            .unwrap();
+        server.send(Ping::new(*b"progress").into()).await.unwrap();
+        assert!(matches!(server.next().await.unwrap().unwrap(), Frame::Ping(p) if p.is_ack()));
+        write.await.unwrap();
+        let Frame::Data(frame) = server.next().await.unwrap().unwrap() else {
+            panic!("expected DATA")
+        };
+        received.extend_from_slice(frame.payload());
+        assert_eq!(received.len(), data.len());
+        assert_eq!(received, data);
+        assert!(frame.is_end_stream());
+    }
 
     #[tokio::test]
     async fn test_client_write_timeout() {

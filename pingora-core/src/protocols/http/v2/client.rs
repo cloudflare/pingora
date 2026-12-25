@@ -163,7 +163,7 @@ impl Http2Session {
             .as_mut()
             .expect("Try to write request body before sending request header");
 
-        super::write_body(body_writer, data, end, self.write_timeout)
+        super::write_body_inner(body_writer, data, end, self.write_timeout, true)
             .await
             .map_err(|e| self.handle_err(e))?;
         self.ended = self.ended || end;
