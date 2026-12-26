@@ -162,6 +162,12 @@ impl HttpPersistentSettings {
         self.pipelined_prefix = Some(prefix);
     }
 
+    /// Return the length in bytes of any pipelined prefix stored for the next
+    /// session on this connection, or `0` if none is set.
+    pub fn pipelined_prefix_len(&self) -> usize {
+        self.pipelined_prefix.as_ref().map_or(0, BytesMut::len)
+    }
+
     pub fn apply_to_session<CS>(self, session: &mut ServerSession<CS>)
     where
         CS: CustomServerSession,

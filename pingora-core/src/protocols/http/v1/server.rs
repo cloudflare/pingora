@@ -155,6 +155,11 @@ pub struct HttpSession {
     /// call to [`Self::read_request`]. Set via [`Self::set_pipelined_prefix`] after
     /// the previous session's [`BodyReader::take_body_overread`] yielded bytes.
     pipelined_prefix: Option<BytesMut>,
+    /// Length in bytes of the pipelined prefix handed to this session from the
+    /// previous request on the same connection. Preserved after
+    /// [`Self::read_request`] consumes `pipelined_prefix` so callers accounting
+    /// transport reads per request can attribute those bytes.
+    pipelined_prefix_len: usize,
     /// Set once the idle-branch of [`Self::read_body_or_idle`] has read early
     /// data after the request body and pushed it onto the body reader's
     /// overread surface. Further idle polls on the same request do not
@@ -214,6 +219,7 @@ impl HttpSession {
             pipelining_enabled: false,
             header_limit: HeaderLimit::default(),
             pipelined_prefix: None,
+            pipelined_prefix_len: 0,
             idle_bytes_stashed: false,
         }
     }
@@ -305,11 +311,12 @@ impl HttpSession {
         // below tries to parse first when we already have pipelined bytes —
         // a pipelined prefix can contain a complete request header, in which
         // case we must NOT issue another stream read (which would block).
-        let mut buf = self
+        let taken_prefix = self
             .pipelined_prefix
             .take()
-            .filter(|prefix| !prefix.is_empty())
-            .unwrap_or_else(|| BytesMut::with_capacity(INIT_HEADER_BUF_SIZE));
+            .filter(|prefix| !prefix.is_empty());
+        self.pipelined_prefix_len = taken_prefix.as_ref().map_or(0, BytesMut::len);
+        let mut buf = taken_prefix.unwrap_or_else(|| BytesMut::with_capacity(INIT_HEADER_BUF_SIZE));
         let mut already_read = buf.len();
         let mut skip_next_read = already_read != 0;
         let mut detached_suffix = None;
@@ -1058,7 +1065,24 @@ impl HttpSession {
             self.pipelined_prefix.is_none(),
             "pipelined prefix already set"
         );
+        self.pipelined_prefix_len = prefix.len();
         self.pipelined_prefix = Some(prefix);
+    }
+
+    /// Return the number of pipelined prefix bytes handed to this session from
+    /// the previous request on the same HTTP/1.1 connection.
+    ///
+    /// Remains available both before and after [`Self::read_request`] consumes
+    /// the prefix buffer.
+    pub fn pipelined_prefix_len(&self) -> usize {
+        self.pipelined_prefix_len
+    }
+
+    /// Return the number of bytes currently buffered past the end of this
+    /// session's request body (belonging to a pipelined next request), or `0`
+    /// when no overread is present.
+    pub fn body_overread_len(&self) -> usize {
+        self.body_reader.get_body_overread().map_or(0, <[u8]>::len)
     }
 
     /// Take ownership of bytes read past the end of this session's request
@@ -4258,7 +4282,9 @@ mod test_pipelining {
         a.read_request().await.unwrap();
         assert_eq!(a.req_header().uri.path(), "/one");
 
+        assert_eq!(a.pipelined_prefix_len(), 0);
         let reused = a.reuse().await.unwrap().expect("connection reusable");
+        assert_eq!(reused.pipelined_prefix_len(), req2.len());
         let (stream, prefix) = reused.into_parts();
         let prefix = prefix.expect("pipelined prefix must be extracted during reuse");
         assert_eq!(prefix.as_ref(), req2);
@@ -4266,11 +4292,53 @@ mod test_pipelining {
         let mut b = HttpSession::new(stream);
         b.set_pipelining_enabled(true);
         b.set_pipelined_prefix(prefix);
+        assert_eq!(b.pipelined_prefix_len(), req2.len());
         b.read_request()
             .await
             .unwrap()
             .expect("pipelined request must parse");
         assert_eq!(b.req_header().uri.path(), "/two");
+        assert_eq!(b.pipelined_prefix_len(), req2.len());
+    }
+
+    /// Chunked body overread length is observable before reuse and preserved as
+    /// pipelined_prefix_len on the next session before and after read_request.
+    #[tokio::test]
+    async fn chunked_overread_and_pipelined_prefix_len_exposed() {
+        init_log();
+        let req1 = b"POST /chunked HTTP/1.1\r\nHost: pingora.org\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let req2_head = b"GET /next HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let mut wire = Vec::with_capacity(req1.len() + req2_head.len());
+        wire.extend_from_slice(req1);
+        wire.extend_from_slice(req2_head);
+
+        let mock_io = Builder::new().read(&wire).build();
+        let mut first = crate::protocols::http::ServerSession::new_http1(Box::new(mock_io));
+        first.set_pipelining_enabled(true);
+        assert!(first.read_request().await.unwrap());
+        assert_eq!(first.pipelined_prefix_len(), 0);
+        assert_eq!(first.body_overread_len(), 0);
+
+        let body = first.read_request_body().await.unwrap().unwrap();
+        assert_eq!(body.as_ref(), b"hello");
+        assert!(first.read_request_body().await.unwrap().is_none());
+        assert_eq!(first.body_overread_len(), req2_head.len());
+
+        let persistent = crate::apps::HttpPersistentSettings::for_session(&first);
+        let reusable = first.finish().await.unwrap().expect("reusable");
+        assert_eq!(reusable.pipelined_prefix_len(), req2_head.len());
+
+        let reused = crate::apps::ReusedHttpStream::from_reusable_stream(reusable, persistent);
+        let (stream, settings) = reused.consume();
+        let settings = settings.expect("persistent settings");
+        assert_eq!(settings.pipelined_prefix_len(), req2_head.len());
+
+        let mut second = crate::protocols::http::ServerSession::new_http1(stream);
+        settings.apply_to_session(&mut second);
+        assert_eq!(second.pipelined_prefix_len(), req2_head.len());
+        assert!(second.read_request().await.unwrap());
+        assert_eq!(second.req_header().uri.path(), "/next");
+        assert_eq!(second.pipelined_prefix_len(), req2_head.len());
     }
 
     /// Content-Length: 0 has the same extraction requirement as absent length.

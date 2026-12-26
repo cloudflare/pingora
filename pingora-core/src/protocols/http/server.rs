@@ -46,6 +46,12 @@ impl ReusableHttpStream {
         }
     }
 
+    /// Return the length in bytes of any pipelined prefix read for the next
+    /// request on this connection, or `0` if none is present.
+    pub fn pipelined_prefix_len(&self) -> usize {
+        self.pipelined_prefix.as_ref().map_or(0, BytesMut::len)
+    }
+
     /// Split the reusable connection into its underlying stream and optional
     /// bytes already read for the next pipelined request.
     pub fn into_parts(self) -> (Stream, Option<BytesMut>) {
@@ -1095,6 +1101,28 @@ where
     pub fn set_pipelined_prefix(&mut self, prefix: BytesMut) {
         if let Self::H1(s) = self {
             s.set_pipelined_prefix(prefix);
+        }
+    }
+
+    /// Return the number of pipelined prefix bytes handed to this session from
+    /// the previous request on the same HTTP/1.1 connection.
+    ///
+    /// Always `0` for non-H1 sessions or for the first request on a connection.
+    pub fn pipelined_prefix_len(&self) -> usize {
+        match self {
+            Self::H1(s) => s.pipelined_prefix_len(),
+            _ => 0,
+        }
+    }
+
+    /// Return the number of bytes currently buffered past the end of this
+    /// session's HTTP/1.x request body (belonging to a pipelined next request).
+    ///
+    /// Always `0` for non-H1 sessions or before the request body reaches its end.
+    pub fn body_overread_len(&self) -> usize {
+        match self {
+            Self::H1(s) => s.body_overread_len(),
+            _ => 0,
         }
     }
 
