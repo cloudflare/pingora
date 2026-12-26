@@ -165,9 +165,30 @@ impl ConnectionRef {
 
     // spawn a stream if more stream is allowed, otherwise return Ok(None)
     pub async fn spawn_stream(&self) -> Result<Option<Http2Session>> {
+        self.spawn_stream_inner(false).await
+    }
+
+    // Spawn a stream only if the connection still has at least one active stream.
+    // Used when reusing a connection taken from `InUsePool` so that we never start
+    // a new stream on a connection that `release_http_session()` already saw go idle
+    // and moved to the idle pool.
+    async fn spawn_stream_if_in_use(&self) -> Result<Option<Http2Session>> {
+        self.spawn_stream_inner(true).await
+    }
+
+    async fn spawn_stream_inner(&self, require_in_use: bool) -> Result<Option<Http2Session>> {
         // Atomically check if the current_stream is over the limit
         // load(), compare and then fetch_add() cannot guarantee the same
-        let current_streams = self.0.current_streams.fetch_add(1, Ordering::SeqCst);
+        let current_streams = if require_in_use {
+            let _locked = self.0.release_lock.lock();
+            let current = self.0.current_streams.load(Ordering::SeqCst);
+            if current == 0 || current >= self.0.max_streams {
+                return Ok(None);
+            }
+            self.0.current_streams.fetch_add(1, Ordering::SeqCst)
+        } else {
+            self.0.current_streams.fetch_add(1, Ordering::SeqCst)
+        };
         if current_streams >= self.0.max_streams {
             // already over the limit, reset the counter to the previous value
             self.0.current_streams.fetch_sub(1, Ordering::SeqCst);
@@ -420,13 +441,16 @@ impl Connector {
         // which will cause issue where spawn_stream() could return None because others call it
         // first. Thus a caller might have to retry or give up. This issue is more likely to happen
         // when concurrency is high.
-        let maybe_conn = self
+        let (maybe_conn, from_in_use) = match self
             .in_use_pool
             .get(reuse_hash)
             // filter out closed, InUsePool does not have notify closed eviction like the idle pool
             // and it's possible we get an in use connection that is closed and not yet released
             .filter(|c| !c.is_closed())
-            .or_else(|| self.idle_pool.get(&reuse_hash));
+        {
+            Some(conn) => (Some(conn), true),
+            None => (self.idle_pool.get(&reuse_hash), false),
+        };
         if let Some(conn) = maybe_conn {
             #[cfg(unix)]
             if !peer.matches_fd(conn.id()) {
@@ -445,8 +469,12 @@ impl Connector {
                     return Ok(None);
                 }
             }
-            let h2_stream = conn.spawn_stream().await?;
-            if conn.more_streams_allowed() {
+            let h2_stream = if from_in_use {
+                conn.spawn_stream_if_in_use().await?
+            } else {
+                conn.spawn_stream().await?
+            };
+            if h2_stream.is_some() && conn.more_streams_allowed() {
                 self.in_use_pool.insert(reuse_hash, conn);
             }
             Ok(h2_stream)
