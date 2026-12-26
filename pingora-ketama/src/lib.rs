@@ -201,14 +201,14 @@ impl RingBuilder {
         }
     }
 
-    fn push(&mut self, node: u16, hash: u32) {
+    fn push(&mut self, node: usize, hash: u32) {
         match self {
             RingBuilder::V1(ring) => {
                 ring.push(PointV1::new(node as u32, hash));
             }
             #[cfg(feature = "v2")]
             RingBuilder::V2(ring) => {
-                ring.push(PointV2::new(node, hash));
+                ring.push(PointV2::new(node as u16, hash));
             }
         }
     }
@@ -351,7 +351,7 @@ impl Continuum {
                 hasher.update(&prev_hash.to_le_bytes());
 
                 let hash = hasher.finalize();
-                ring.push(node as u16, hash);
+                ring.push(node, hash);
                 prev_hash = hash;
             }
         }
@@ -585,6 +585,22 @@ mod tests {
         // A hash above the last point on the ring belongs to the first point
         assert!(c.ring.len() > 1);
         assert_eq!(c.ring.node_idx(u32::MAX), 0);
+    }
+
+    #[test]
+    fn v1_ring_keeps_node_indexes_above_u16_max() {
+        // One more bucket than a u16 index can address
+        let buckets: Vec<_> = (0..=u16::MAX as u32 + 1)
+            .map(|i| {
+                let [_, a, b, c] = i.to_be_bytes();
+                Bucket::new(SocketAddr::from(([10, a, b, c], 80)), 1)
+            })
+            .collect();
+        let last = buckets.len() - 1;
+
+        let c = Continuum::new(&buckets);
+
+        assert!((0..c.ring.len()).any(|i| c.ring.get(i) == Some(last)));
     }
 
     #[test]
