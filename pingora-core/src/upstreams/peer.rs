@@ -26,7 +26,7 @@ use crate::protocols::tls::PskType;
 #[cfg(unix)]
 use crate::protocols::ConnFdReusable;
 use crate::protocols::TcpKeepalive;
-use crate::utils::tls::{get_organization_unit, CertKey};
+use crate::utils::tls::{get_organization_unit, hash_cert, CertKey};
 use ahash::AHasher;
 use derivative::Derivative;
 use pingora_error::{
@@ -885,6 +885,15 @@ impl Hash for HttpPeer {
         self.verify_cert().hash(state);
         self.verify_hostname().hash(state);
         self.alternative_cn().hash(state);
+        // per-peer CA trust anchors
+        if let Some(cas) = self.get_ca() {
+            1u8.hash(state);
+            for ca in cas.iter() {
+                hash_cert(ca, state);
+            }
+        } else {
+            0u8.hash(state);
+        }
         #[cfg(feature = "s2n")]
         self.get_psk().hash(state);
         self.group_key.hash(state);

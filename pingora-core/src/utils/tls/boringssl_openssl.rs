@@ -54,6 +54,15 @@ pub fn get_serial(cert: &X509) -> Result<String> {
     Ok(hex_str.to_owned())
 }
 
+/// Hash a CA certificate into the given hasher for connection-reuse isolation.
+pub(crate) fn hash_cert<H: Hasher>(cert: &X509, state: &mut H) {
+    if let Ok(der) = cert.to_der() {
+        der.hash(state);
+    } else if let Ok(serial) = get_serial(cert) {
+        serial.hash(state);
+    }
+}
+
 /// This type contains a list of one or more certificates and an associated private key. The leaf
 /// certificate should always be first.
 #[derive(Clone)]

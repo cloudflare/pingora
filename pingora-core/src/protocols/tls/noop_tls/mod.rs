@@ -236,4 +236,6 @@ pub mod utils {
     pub fn get_organization_unit(_: &CertWrapper) -> Option<String> {
         None
     }
+
+    pub(crate) fn hash_cert<H: std::hash::Hasher>(_: &CertWrapper, _: &mut H) {}
 }
