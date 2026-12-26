@@ -17,6 +17,7 @@ fn buckets() -> Vec<Bucket> {
 }
 
 pub fn main() {
+    let buckets = buckets();
     let _profiler = dhat::Profiler::new_heap();
-    let _c = Continuum::new(&buckets());
+    let _c = Continuum::new(&buckets);
 }
