@@ -178,6 +178,12 @@ impl<T> PoolNode<T> {
         } // lock drops here
 
         let _queue_lock = self.hot_queue_remove_lock.lock();
+        // Another remove() may have moved the item from the hot queue to the map
+        // while we waited for hot_queue_remove_lock.
+        let removed = self.connections.lock().remove(&id);
+        if removed.is_some() {
+            return removed;
+        }
         // check the hot queue, note that the queue can be accessed in parallel by insert and get
         let max_len = self.hot_queue.len();
         for _ in 0..max_len {
@@ -1334,5 +1340,43 @@ mod tests {
             0,
             "node should be cleaned up again after get"
         );
+    }
+
+    #[test]
+    fn test_pool_node_remove_finds_item_under_contention() {
+        const THREADS: usize = 4;
+        const ITEMS_PER_THREAD: usize = HOT_QUEUE_SIZE / 2;
+        const ROUNDS: usize = 2_000;
+
+        let node: Arc<PoolNode<ID>> = Arc::new(PoolNode::new());
+        let start = Arc::new(std::sync::Barrier::new(THREADS));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let node = node.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    let base = (t * ITEMS_PER_THREAD + 1) as ID;
+                    let ids: Vec<ID> = (0..ITEMS_PER_THREAD as ID).map(|i| base + i).collect();
+                    start.wait();
+                    for _ in 0..ROUNDS {
+                        for &id in &ids {
+                            node.insert(id, id);
+                        }
+                        for &id in &ids {
+                            assert_eq!(
+                                node.remove(id),
+                                Some(id),
+                                "item {id} was present in the node but remove() missed it"
+                            );
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
