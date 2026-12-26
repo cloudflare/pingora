@@ -136,9 +136,7 @@ where
             return Poll::Ready(Ok(v));
         }
 
-        let delay = me
-            .delay
-            .get_or_insert_with(|| Box::pin(me.callback.timeout()));
+        let delay = me.delay.get_or_insert_with(|| me.callback.timeout());
 
         match delay.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
@@ -150,6 +148,33 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_polls_reuse_the_callback_delay() {
+        use std::cell::Cell;
+
+        struct OneShot(Cell<Option<Pin<Box<tokio::time::Sleep>>>>);
+
+        impl ToTimeout for OneShot {
+            fn create(d: Duration) -> Self {
+                Self(Cell::new(Some(Box::pin(tokio_sleep(d)))))
+            }
+
+            fn timeout(&self) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
+                self.0.take().expect("delay requested twice")
+            }
+        }
+
+        let mut callback = OneShot::create(Duration::from_secs(60));
+        let original = std::ptr::from_ref(callback.0.get_mut().as_deref().unwrap());
+        let mut timeout = Timeout::new_with_callback(std::future::pending::<()>(), callback);
+        let mut cx = task::Context::from_waker(task::Waker::noop());
+        for _ in 0..2 {
+            assert!(Pin::new(&mut timeout).poll(&mut cx).is_pending());
+            let stored = timeout.delay.as_deref().unwrap();
+            assert!(std::ptr::addr_eq(original, stored));
+        }
+    }
 
     #[tokio::test]
     async fn test_timeout() {
