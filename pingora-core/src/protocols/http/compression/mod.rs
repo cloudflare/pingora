@@ -44,6 +44,15 @@ pub trait Encode {
     /// helps the encoder to flush out the remaining buffered encoded data because certain compression
     /// algorithms prefer to collect large enough data to compress all together.
     fn encode(&mut self, input: &[u8], end: bool) -> Result<Bytes>;
+    /// Flush any buffered encoded data without ending the stream.
+    ///
+    /// Callers may invoke this when no more input is immediately available
+    /// (for example, while an upstream pauses) so downstream receives already
+    /// encoded bytes promptly. Calling `flush` after every chunk can degrade
+    /// the compression ratio.
+    fn flush(&mut self) -> Result<Bytes> {
+        Ok(Bytes::new())
+    }
     /// Return the Encoder's name, the total input bytes, the total output bytes and the total
     /// duration spent on encoding the data.
     fn stat(&self) -> (&'static str, usize, usize, Duration);
@@ -409,6 +418,32 @@ impl ResponseCompressionCtx {
                     self.0 = CtxInner::BodyPhase(None);
                     None
                 })
+            }
+        }
+    }
+
+    /// Flush any buffered encoded data without ending the stream.
+    ///
+    /// Call this when no more response body data is immediately available
+    /// (for example, while the upstream pauses) so downstream receives partial
+    /// encoded output promptly.
+    ///
+    /// Returns `None` if compression is not active, the context is still in the
+    /// header phase, or flushing produced no bytes.
+    pub fn flush(&mut self) -> Option<Bytes> {
+        match &mut self.0 {
+            CtxInner::HeaderPhase { .. } => None,
+            CtxInner::BodyPhase(compressor) => {
+                let result = compressor.as_mut().map(|c| c.flush()).transpose();
+                match result {
+                    Ok(Some(bytes)) if !bytes.is_empty() => Some(bytes),
+                    Ok(_) => None,
+                    Err(e) => {
+                        warn!("Failed to flush compressor, compression disabled, {}", e);
+                        self.0 = CtxInner::BodyPhase(None);
+                        None
+                    }
+                }
             }
         }
     }
@@ -1468,5 +1503,77 @@ mod tests_dictionary_compression {
         resp.insert_header("content-length", "0").unwrap();
         ctx.response_header_filter(&mut resp, true);
         assert!(!ctx.is_header_phase());
+    }
+
+    #[test]
+    fn ctx_flush_in_header_phase_and_disabled_is_none() {
+        let mut ctx = ResponseCompressionCtx::new(6, false, false);
+        assert!(ctx.flush().is_none());
+
+        let mut disabled = ctx_for_test(0, false, Some("gzip"));
+        let mut resp = resp_for_test(200, None);
+        disabled.response_header_filter(&mut resp, false);
+        assert!(disabled.flush().is_none());
+    }
+
+    #[test]
+    fn ctx_flush_gzip_and_zstd_with_content_length() {
+        use std::io::Read;
+
+        let part1 = Bytes::from_static(b"first part before pause - hello hello hello ");
+        let part2 = Bytes::from_static(b"second part after pause - world world world!");
+        let total_len = part1.len() + part2.len();
+
+        for encoding in ["gzip", "zstd"] {
+            let mut ctx = ctx_for_test(6, false, Some(encoding));
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", "text/plain").unwrap();
+            resp.insert_header("content-length", total_len.to_string())
+                .unwrap();
+            ctx.response_header_filter(&mut resp, false);
+
+            assert_eq!(
+                resp.headers.get("content-encoding").unwrap().as_bytes(),
+                encoding.as_bytes()
+            );
+            assert!(resp.headers.get("content-length").is_none());
+            assert_eq!(
+                resp.headers.get("transfer-encoding").unwrap().as_bytes(),
+                b"chunked"
+            );
+
+            let mut out = Vec::new();
+            let c1 = ctx.response_body_filter(Some(&part1), false).unwrap();
+            out.extend_from_slice(&c1);
+
+            let flushed = ctx
+                .flush()
+                .unwrap_or_else(|| panic!("{encoding} flush must return buffered bytes"));
+            assert!(!flushed.is_empty());
+            out.extend_from_slice(&flushed);
+
+            let c2 = ctx.response_body_filter(Some(&part2), true).unwrap();
+            out.extend_from_slice(&c2);
+
+            let mut decoded = Vec::new();
+            match encoding {
+                "gzip" => {
+                    flate2::read::GzDecoder::new(out.as_slice())
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                }
+                "zstd" => {
+                    zstd::stream::read::Decoder::new(out.as_slice())
+                        .unwrap()
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let mut expected = part1.to_vec();
+            expected.extend_from_slice(&part2);
+            assert_eq!(decoded, expected);
+        }
     }
 }

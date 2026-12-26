@@ -71,6 +71,17 @@ impl Encode for Compressor {
         Ok(std::mem::take(compress.get_mut()).into()) // into() Bytes will drop excess capacity
     }
 
+    fn flush(&mut self) -> Result<Bytes> {
+        let start = Instant::now();
+        let mut compress = self.compress.lock();
+        compress
+            .flush()
+            .or_err(COMPRESSION_ERROR, "while flushing zstd")?;
+        self.total_out += compress.get_ref().len();
+        self.duration += start.elapsed();
+        Ok(std::mem::take(compress.get_mut()).into())
+    }
+
     fn stat(&self) -> (&'static str, usize, usize, Duration) {
         ("zstd", self.total_in, self.total_out, self.duration)
     }
@@ -144,6 +155,20 @@ impl Encode for DictionaryCompressor {
         Ok(std::mem::take(compress.get_mut()).into())
     }
 
+    fn flush(&mut self) -> Result<Bytes> {
+        if !self.header_written {
+            return Ok(Bytes::new());
+        }
+        let start = Instant::now();
+        let mut compress = self.compress.lock();
+        compress
+            .flush()
+            .or_err(COMPRESSION_ERROR, "while flushing dcz")?;
+        self.total_out += compress.get_ref().len();
+        self.duration += start.elapsed();
+        Ok(std::mem::take(compress.get_mut()).into())
+    }
+
     fn stat(&self) -> (&'static str, usize, usize, Duration) {
         ("dcz", self.total_in, self.total_out, self.duration)
     }
@@ -166,6 +191,48 @@ mod tests_stream {
         // the zstd Magic_Number
         assert_eq!(&compressed[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
         assert!(compressed.len() < input.len());
+    }
+
+    #[test]
+    fn zstd_flush_emits_partial_data_and_finishes_valid_stream() {
+        let part1 = b"first half of zstd response body - repeated data repeated data ";
+        let part2 = b"second half after upstream pause - more data more data!";
+
+        let mut compressor = Compressor::new(11);
+        let mut out = Vec::new();
+
+        // Flushing is not the default after every chunk.
+        let chunk1 = compressor.encode(part1, false).unwrap();
+        assert!(chunk1.is_empty());
+
+        // Explicit flush emits the zstd frame header and compressed chunk1.
+        let flushed = compressor.flush().unwrap();
+        assert!(
+            !flushed.is_empty(),
+            "zstd flush must emit buffered compressed bytes"
+        );
+        assert_eq!(&flushed[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+        out.extend_from_slice(&flushed);
+
+        // Verify part1 is decodable before part2 is encoded.
+        let mut partial_decoder = zstd::stream::write::Decoder::new(Vec::new()).unwrap();
+        partial_decoder.write_all(&out).unwrap();
+        partial_decoder.flush().unwrap();
+        assert_eq!(partial_decoder.get_ref().as_slice(), part1);
+
+        // Finish with part2 and verify full roundtrip.
+        let chunk2 = compressor.encode(part2, true).unwrap();
+        out.extend_from_slice(&chunk2);
+
+        assert_eq!(compressor.total_in, part1.len() + part2.len());
+        assert_eq!(compressor.total_out, out.len());
+
+        let mut full_decoder = zstd::stream::read::Decoder::new(out.as_slice()).unwrap();
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut full_decoder, &mut decoded).unwrap();
+        let mut expected = Vec::from(part1.as_slice());
+        expected.extend_from_slice(part2);
+        assert_eq!(decoded, expected);
     }
 }
 
@@ -313,5 +380,48 @@ mod tests_dictionary {
         std::io::Read::read_to_end(&mut decoder, &mut decompressed).unwrap();
 
         assert_eq!(decompressed, input);
+    }
+
+    #[test]
+    fn dcz_flush_before_header_is_noop() {
+        let hash = test_dictionary_hash();
+        let mut compressor = DictionaryCompressor::new(3, TEST_DICTIONARY, hash).unwrap();
+        let flushed = compressor.flush().unwrap();
+        assert!(flushed.is_empty());
+        assert!(!compressor.header_written);
+    }
+
+    #[test]
+    fn dcz_flush_emits_partial_data_and_finishes_valid_stream() {
+        let hash = test_dictionary_hash();
+        let mut compressor = DictionaryCompressor::new(11, TEST_DICTIONARY, hash).unwrap();
+
+        let part1 = b"The quick brown fox jumps over the lazy dog. ";
+        let part2 = b"HTTP headers, JSON structures, HTML tags.";
+
+        let mut out = Vec::new();
+        let chunk1 = compressor.encode(part1, false).unwrap();
+        assert!(chunk1.len() >= DCZ_HEADER_SIZE);
+        assert_eq!(&chunk1[..8], &DCZ_MAGIC);
+        out.extend_from_slice(&chunk1);
+
+        let flushed = compressor.flush().unwrap();
+        assert!(
+            !flushed.is_empty(),
+            "dcz flush must emit buffered compressed bytes"
+        );
+        out.extend_from_slice(&flushed);
+
+        let chunk2 = compressor.encode(part2, true).unwrap();
+        out.extend_from_slice(&chunk2);
+
+        let zstd_data = &out[DCZ_HEADER_SIZE..];
+        let mut decoder =
+            zstd::stream::read::Decoder::with_dictionary(zstd_data, TEST_DICTIONARY).unwrap();
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut decoded).unwrap();
+        let mut expected = Vec::from(part1.as_slice());
+        expected.extend_from_slice(part2);
+        assert_eq!(decoded, expected);
     }
 }

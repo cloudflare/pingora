@@ -889,6 +889,76 @@ async fn test_upstream_compression() {
 }
 
 #[tokio::test]
+async fn test_upstream_compression_flushes_during_pause() {
+    init_proxy().await;
+
+    let part1 = b"first portion of response body sent before upstream pause! ";
+    let part2 = b"second portion sent after pause to finish content-length.";
+    let total_len = part1.len() + part2.len();
+
+    let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+    let resume_origin = resume.clone();
+    let origin = RawHttpOrigin::bind(move |mut stream, _addr| {
+        let resume_origin = resume_origin.clone();
+        async move {
+            let _ = read_http1_head(&mut stream).await;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(part1).await.unwrap();
+            stream.flush().await.unwrap();
+
+            // Hold the second half until the client confirms it received the first half.
+            resume_origin.notified().await;
+            stream.write_all(part2).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let origin_port = origin.addr().port().to_string();
+
+    let client = reqwest::ClientBuilder::new()
+        .gzip(true)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let mut res = client
+        .get("http://127.0.0.1:6147/no_compression")
+        .header("x-port", &origin_port)
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers().get("content-length").is_none());
+
+    // Read the first decompressed chunk while the upstream is paused.
+    let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(2), res.chunk())
+        .await
+        .expect("timed out waiting for flushed compressed chunk during upstream pause")
+        .unwrap()
+        .expect("expected non-empty chunk during upstream pause");
+    assert!(
+        !first_chunk.is_empty(),
+        "expected non-empty body bytes during upstream pause"
+    );
+
+    // Release the upstream pause and read the remainder.
+    resume.notify_one();
+    let mut decoded = first_chunk.to_vec();
+    while let Some(chunk) = res.chunk().await.unwrap() {
+        decoded.extend_from_slice(&chunk);
+    }
+
+    let mut expected = part1.to_vec();
+    expected.extend_from_slice(part2);
+    assert_eq!(decoded, expected);
+    origin.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_downstream_compression() {
     init_proxy().await;
     let origin = HttpOrigin::bind(|_request| async {

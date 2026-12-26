@@ -434,16 +434,21 @@ where
                 break; // upstream closed
             }
         }
-        response_state.maybe_set_upstream_producer_done(tasks.iter().any(HttpTask::is_end));
+        let upstream_ended = tasks.iter().any(HttpTask::is_end);
+        response_state.maybe_set_upstream_producer_done(upstream_ended);
 
         /* run filters before sending to downstream */
         let mut filtered_tasks = Vec::with_capacity(TASK_BUFFER_SIZE);
+        let mut saw_body_chunk = false;
         for mut t in tasks {
             if self.revalidate_or_stale(session, &mut t, ctx).await {
                 serve_from_cache.enable();
                 response_state.enable_cached_response();
                 // skip downstream filtering entirely as the 304 will not be sent
                 break;
+            }
+            if matches!(t, HttpTask::Body(_, false)) {
+                saw_body_chunk = true;
             }
             #[cfg(feature = "upstream_modules")]
             if let HttpTask::Header(header, end_of_stream) = &t {
@@ -476,6 +481,29 @@ where
                 }
             }
             filtered_tasks.push(task);
+        }
+
+        // No more tasks are immediately ready from upstream; if the response body
+        // has started and has not ended, flush any buffered compressed bytes so
+        // downstream receives partial output promptly during upstream pauses.
+        if saw_body_chunk
+            && !upstream_ended
+            && !serve_from_cache.should_discard_upstream()
+            && !session.downstream_abandoned_during_cache_fill()
+        {
+            if let Some(flushed) = session.upstream_compression.flush() {
+                let task = self
+                    .h1_response_filter(
+                        session,
+                        HttpTask::Body(Some(flushed), false),
+                        ctx,
+                        serve_from_cache,
+                        range_body_filter,
+                        false,
+                    )
+                    .await?;
+                filtered_tasks.push(task);
+            }
         }
 
         if !serve_from_cache.should_write_response(session.downstream_abandoned_during_cache_fill())
