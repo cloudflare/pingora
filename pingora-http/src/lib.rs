@@ -401,11 +401,10 @@ impl RequestHeader {
 
     /// Return the file extension of the path
     pub fn uri_file_extension(&self) -> Option<&str> {
-        // get everything after the last '.' in path
-        let (_, ext) = self
-            .uri
-            .path_and_query()
-            .and_then(|pq| pq.path().rsplit_once('.'))?;
+        // get everything after the last '.' in the last path segment
+        let path = self.uri.path_and_query()?.path();
+        let file_name = path.rsplit('/').next()?;
+        let (_, ext) = file_name.rsplit_once('.')?;
         Some(ext)
     }
 
@@ -1246,6 +1245,21 @@ mod tests {
 
     // These two no longer need patched_http1: the target carries no representable
     // path-and-query, so the Uri is rooted without consulting the linked http crate.
+    #[test]
+    fn test_uri_file_extension() {
+        let ext = |path: &str| {
+            RequestHeader::build("GET", path.as_bytes(), None)
+                .unwrap()
+                .uri_file_extension()
+                .map(str::to_string)
+        };
+        assert_eq!(ext("/a/b.html").as_deref(), Some("html"));
+        assert_eq!(ext("/a/b.tar.gz?x=1.2").as_deref(), Some("gz"));
+        assert_eq!(ext("/v1.2/users"), None);
+        assert_eq!(ext("/assets.d/"), None);
+        assert_eq!(ext("/"), None);
+    }
+
     #[test]
     fn test_invalid_path() {
         let raw_path = b"Hello\xF0\x90\x80World";
