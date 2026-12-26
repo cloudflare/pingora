@@ -25,6 +25,7 @@
 //!
 //! - **Serialization**: Pipelined via the actor — no locks, no contention.
 
+use crate::apply_weight_change;
 use crate::linked_list::LinkedList;
 use hashbrown::HashMap;
 use rand::{Rng, SeedableRng};
@@ -155,8 +156,7 @@ impl<K: Hash + Default + Clone> ShardState<K> {
                 .expect("index/list out of sync");
             let old_weight = node.1;
             if weight != old_weight {
-                self.used_weight += weight;
-                self.used_weight -= old_weight;
+                self.used_weight = self.used_weight - old_weight + weight;
                 node.1 = weight;
             }
             self.order.promote(list_index);
@@ -190,8 +190,7 @@ impl<K: Hash + Default + Clone> ShardState<K> {
             let incremented = old_weight.saturating_add(delta);
             let new_weight = max_weight.map_or(incremented, |m| incremented.min(m).max(old_weight));
             if new_weight != old_weight {
-                self.used_weight += new_weight;
-                self.used_weight -= old_weight;
+                self.used_weight = self.used_weight - old_weight + new_weight;
                 node.1 = new_weight;
             }
             self.order.promote(list_index);
@@ -910,10 +909,7 @@ fn admit_inner<K, const N: usize>(
     ctx.map.insert(key_hash, weight, &guard);
     drop(guard);
 
-    ctx.counters.weight.fetch_add(weight, Ordering::Relaxed);
-    if old_weight > 0 {
-        ctx.counters.weight.fetch_sub(old_weight, Ordering::Relaxed);
-    }
+    apply_weight_change(&ctx.counters.weight, old_weight, weight);
     if is_new {
         ctx.counters.len.fetch_add(1, Ordering::Relaxed);
         ctx.counters.shard_lens[ctx.shard_idx].fetch_add(1, Ordering::Relaxed);
@@ -944,9 +940,7 @@ fn process_msg<K, const N: usize>(
                 let guard = ctx.map.guard();
                 ctx.map.insert(key_hash, new_weight, &guard);
                 drop(guard);
-                // Reconcile the shared weight counter by the net change.
-                ctx.counters.weight.fetch_add(new_weight, Ordering::Relaxed);
-                ctx.counters.weight.fetch_sub(old_weight, Ordering::Relaxed);
+                apply_weight_change(&ctx.counters.weight, old_weight, new_weight);
             }
             if admitted {
                 ctx.counters.len.fetch_add(1, Ordering::Relaxed);
@@ -1142,6 +1136,19 @@ mod tests {
         assert_eq!(lru.peek_weight(&key(1)), Some(10));
         assert_eq!(lru.peek_weight(&key(2)), Some(20));
         assert_eq!(lru.peek_weight(&key(3)), Some(30));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replacing_weight_near_usize_max() {
+        let (lru, _shutdown) = make_lru::<1>(usize::MAX, 2);
+        lru.admit(key(1), 1);
+        lru.increment_weight(&key(1), usize::MAX, None);
+        assert_eq!(lru.shard_weight(0).await, Some(usize::MAX));
+        assert_eq!(lru.weight(), usize::MAX);
+
+        lru.admit(key(1), 2);
+        assert_eq!(lru.shard_weight(0).await, Some(2));
+        assert_eq!(lru.weight(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]
