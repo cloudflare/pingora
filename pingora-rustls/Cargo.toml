@@ -4,6 +4,7 @@ version = "0.9.0"
 license = "Apache-2.0"
 edition = "2021"
 repository = "https://github.com/cloudflare/pingora"
+readme.workspace = true
 categories = ["asynchronous", "network-programming"]
 keywords = ["async", "tls", "ssl", "pingora"]
 description = """
