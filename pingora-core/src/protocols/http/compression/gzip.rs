@@ -110,6 +110,16 @@ impl Encode for Compressor {
         Ok(std::mem::take(self.compress.get_mut()).into()) // into() Bytes will drop excess capacity
     }
 
+    fn flush(&mut self) -> Result<Bytes> {
+        let start = Instant::now();
+        self.compress
+            .flush()
+            .or_err(COMPRESSION_ERROR, "while flushing Gzip")?;
+        self.total_out += self.compress.get_ref().len();
+        self.duration += start.elapsed();
+        Ok(std::mem::take(self.compress.get_mut()).into())
+    }
+
     fn stat(&self) -> (&'static str, usize, usize, Duration) {
         ("gzip", self.total_in, self.total_out, self.duration)
     }
@@ -180,5 +190,49 @@ mod tests_stream {
         assert_eq!(decompressor.total_out, decompressed.len());
 
         assert!(decompressor.get_ref().is_empty());
+    }
+
+    #[test]
+    fn gzip_flush_emits_partial_data_and_finishes_valid_stream() {
+        use std::io::Read;
+
+        let part1 = b"first half of the response body - hello world! ";
+        let part2 = b"second half after upstream pause - goodbye!";
+
+        let mut compressor = Compressor::new(6);
+        let mut out = Vec::new();
+
+        // Without flush, encoding a small chunk should not finish the stream.
+        let chunk1 = compressor.encode(part1, false).unwrap();
+        out.extend_from_slice(&chunk1);
+
+        // Explicit flush must emit compressed bytes containing part1 immediately.
+        let flushed = compressor.flush().unwrap();
+        assert!(
+            !flushed.is_empty(),
+            "gzip flush must emit buffered compressed bytes"
+        );
+        out.extend_from_slice(&flushed);
+
+        // Verify part1 is already decodable before part2 is encoded.
+        let mut partial_decoder = flate2::write::GzDecoder::new(Vec::new());
+        partial_decoder.write_all(&out).unwrap();
+        partial_decoder.flush().unwrap();
+        assert_eq!(partial_decoder.get_ref().as_slice(), part1);
+
+        // Finish the stream with part2 and verify full roundtrip.
+        let chunk2 = compressor.encode(part2, true).unwrap();
+        out.extend_from_slice(&chunk2);
+
+        assert_eq!(compressor.total_in, part1.len() + part2.len());
+        assert_eq!(compressor.total_out, out.len());
+        assert!(compressor.get_ref().is_empty());
+
+        let mut full_decoder = flate2::read::GzDecoder::new(out.as_slice());
+        let mut decoded = Vec::new();
+        full_decoder.read_to_end(&mut decoded).unwrap();
+        let mut expected = Vec::from(part1.as_slice());
+        expected.extend_from_slice(part2);
+        assert_eq!(decoded, expected);
     }
 }
