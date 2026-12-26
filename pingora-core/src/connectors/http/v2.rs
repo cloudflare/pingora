@@ -30,7 +30,7 @@ use pingora_pool::{ConnectionMeta, ConnectionPool, PoolNode};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -208,7 +208,10 @@ impl ConnectionRef {
 
 pub struct InUsePool {
     // TODO: use pingora hashmap to shard the lock contention
-    pools: RwLock<HashMap<u64, PoolNode<ConnectionRef>>>,
+    // Hold weak references so that only active sessions and the idle pool keep a connection alive.
+    // Otherwise a session dropped without release_http_session() (e.g. task cancellation) pins the
+    // connection here with no idle timer.
+    pools: RwLock<HashMap<u64, PoolNode<Weak<ConnectionRefInner>>>>,
 }
 
 impl InUsePool {
@@ -234,10 +237,12 @@ impl InUsePool {
     }
 
     pub fn insert(&self, reuse_hash: u64, conn: ConnectionRef) {
+        let id = conn.id();
+        let weak = Arc::downgrade(&conn.0);
         {
             let pools = self.pools.read();
             if let Some(pool) = pools.get(&reuse_hash) {
-                pool.insert(conn.id(), conn);
+                pool.insert(id, weak);
                 return;
             }
         } // drop read lock
@@ -246,11 +251,11 @@ impl InUsePool {
         // Double-check: another thread may have inserted a node between
         // dropping the read lock and acquiring this write lock.
         if let Some(pool) = pools.get(&reuse_hash) {
-            pool.insert(conn.id(), conn);
+            pool.insert(id, weak);
             return;
         }
         let pool = PoolNode::new();
-        pool.insert(conn.id(), conn);
+        pool.insert(id, weak);
         pools.insert(reuse_hash, pool);
     }
 
@@ -261,9 +266,15 @@ impl InUsePool {
         let (result, maybe_empty) = {
             let pools = self.pools.read();
             match pools.get(&reuse_hash) {
-                Some(pool) => match pool.get_any() {
-                    Some((_, conn)) => (Some(conn), pool.is_empty()),
-                    None => (None, true),
+                Some(pool) => loop {
+                    match pool.get_any() {
+                        Some((_, weak)) => {
+                            if let Some(conn) = weak.upgrade() {
+                                break (Some(ConnectionRef(conn)), pool.is_empty());
+                            }
+                        }
+                        None => break (None, true),
+                    }
                 },
                 None => (None, false),
             }
@@ -282,7 +293,9 @@ impl InUsePool {
         let (result, maybe_empty) = {
             let pools = self.pools.read();
             if let Some(pool) = pools.get(&reuse_hash) {
-                let removed = pool.remove(id);
+                let removed = pool
+                    .remove(id)
+                    .and_then(|weak| weak.upgrade().map(ConnectionRef));
                 (removed, pool.is_empty())
             } else {
                 (None, false)
@@ -1340,5 +1353,68 @@ mod tests {
         }
         // More late responses than h2's default limit of 1024 local resets.
         assert_eq!(late_responses, ROUNDS * CONCURRENT);
+    }
+
+    #[tokio::test]
+    async fn test_in_use_pool_does_not_keep_dropped_session_alive() {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let (client_res, server_res) = tokio::join!(
+            h2::client::handshake(client_io),
+            h2::server::handshake(server_io),
+        );
+        let (send_req, connection) = client_res.unwrap();
+        let _server_conn = server_res.unwrap();
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let ping_timeout = Arc::new(AtomicBool::new(false));
+        let conn = ConnectionRef::new(
+            send_req,
+            closed_rx.clone(),
+            ping_timeout,
+            1,
+            10,
+            Digest::default(),
+        );
+
+        let conn_handle = tokio::spawn(async move {
+            let _ = connection.await;
+            let _ = closed_tx.send(true);
+        });
+
+        let pool = InUsePool::new();
+        let session = conn.spawn_stream().await.unwrap().unwrap();
+        pool.insert(42, conn);
+
+        // Dropping the only session without calling release_http_session() must allow the
+        // underlying h2 connection to close immediately rather than staying pinned in InUsePool.
+        drop(session);
+
+        tokio::time::timeout(Duration::from_secs(2), conn_handle)
+            .await
+            .expect("connection stayed open while held only by InUsePool")
+            .unwrap();
+        assert!(*closed_rx.borrow());
+        assert!(pool.get(42).is_none());
+        assert!(!pool.pools.read().contains_key(&42));
+    }
+
+    #[tokio::test]
+    async fn test_in_use_pool_get_skips_dead_weak_ref() {
+        let make_conn = |id| async move {
+            let (client_io, _server_io) = tokio::io::duplex(65536);
+            let (send_req, _connection) = h2::client::handshake(client_io).await.unwrap();
+            let (_closed_tx, closed_rx) = watch::channel(false);
+            let ping_timeout = Arc::new(AtomicBool::new(false));
+            ConnectionRef::new(send_req, closed_rx, ping_timeout, id, 10, Digest::default())
+        };
+
+        let pool = InUsePool::new();
+        let live = make_conn(1).await;
+        let dead = make_conn(2).await;
+        pool.insert(7, live.clone());
+        pool.insert(7, dead);
+
+        // `dead` is now dropped, leaving a dead weak entry ahead of `live` in the hot queue.
+        let got = pool.get(7).expect("get should skip dead weak entry");
+        assert_eq!(got.id(), 1);
     }
 }
