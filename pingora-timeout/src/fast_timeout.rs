@@ -55,12 +55,12 @@ fn check_clock_thread(tm: &Arc<TimerManager>) {
 }
 
 fn should_use_tokio_timeout(duration: Duration) -> bool {
-    let threshold_secs = FAST_TIMEOUT_TO_TOKIO_THRESHOLD_SECS.load(Ordering::Relaxed);
-    threshold_secs != FAST_TIMEOUT_TO_TOKIO_DISABLED && duration.as_secs() > threshold_secs
+    fast_timeout_to_tokio_threshold().is_some_and(|threshold| duration > threshold)
 }
 
 /// Set the duration above which [`fast_timeout()`] falls back to Tokio's timeout.
 ///
+/// The threshold is stored in whole seconds, rounding down any fractional part.
 /// When set to `None`, [`fast_timeout()`] never falls back to Tokio's timeout.
 ///
 /// Long Pingora fast-timeout timers are kept in [`TimerManager`] until
@@ -233,9 +233,9 @@ mod tests {
 
     #[test]
     fn test_fast_timeout_uses_tokio_above_threshold() {
-        let callback = FastOrTokioTimeout::create(
-            fast_timeout_to_tokio_threshold().unwrap() + Duration::from_secs(1),
-        );
-        assert!(callback.use_tokio());
+        let threshold = fast_timeout_to_tokio_threshold().unwrap();
+        for excess in [Duration::from_nanos(1), Duration::from_secs(1)] {
+            assert!(FastOrTokioTimeout::create(threshold + excess).use_tokio());
+        }
     }
 }
