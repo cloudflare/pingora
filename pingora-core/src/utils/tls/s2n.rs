@@ -89,6 +89,11 @@ pub fn get_not_after(x509cert: &WrappedX509) -> String {
     x509cert.borrow_cert().validity.not_after.to_string()
 }
 
+/// Hash a CA certificate into the given hasher for connection-reuse isolation.
+pub(crate) fn hash_cert<H: Hasher>(cert: &WrappedX509, state: &mut H) {
+    cert.borrow_raw_cert().hash(state);
+}
+
 /// This type contains a list of one or more certificates and an associated private key. The leaf
 /// certificate should always be first.
 pub struct CertKey {
