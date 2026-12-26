@@ -31,7 +31,7 @@ use crate::protocols::Stream;
 #[cfg(unix)]
 use crate::server::ListenFds;
 use crate::server::{RuntimeOpts, ShutdownWatch};
-use crate::services::Service as ServiceTrait;
+use crate::services::{Service as ServiceTrait, ServiceReadyWatch};
 
 use async_trait::async_trait;
 use log::{debug, error, info};
@@ -51,6 +51,7 @@ where
 {
     name: String,
     listeners: Listeners,
+    listening: Option<tokio::sync::watch::Sender<bool>>,
     app_logic: Option<A>,
     _custom_session: PhantomData<fn() -> DS>,
     /// The number of preferred threads. `None` to follow global setting.
@@ -70,6 +71,7 @@ where
         Service {
             name,
             listeners: Listeners::new(),
+            listening: None,
             app_logic: Some(app_logic),
             _custom_session: PhantomData,
             threads: None,
@@ -89,6 +91,7 @@ where
         Service {
             name,
             listeners,
+            listening: None,
             app_logic: Some(app_logic),
             _custom_session: PhantomData,
             threads: None,
@@ -147,6 +150,19 @@ where
 
     #[cfg(not(feature = "connection_filter"))]
     pub fn set_connection_filter(&mut self, _filter: Arc<dyn ConnectionFilter>) {}
+
+    /// Watch whether this service is listening on all configured endpoints.
+    ///
+    /// Subscribe before adding the service to the server. The watch starts at
+    /// `false`, becomes `true` once all listeners are bound and their accept loops
+    /// have been spawned, and returns to `false` when those loops finish.
+    /// A failed bind never signals readiness. This does not change when
+    /// dependent services start.
+    pub fn listening_watch(&mut self) -> ServiceReadyWatch {
+        self.listening
+            .get_or_insert_with(|| tokio::sync::watch::Sender::new(false))
+            .subscribe()
+    }
 
     /// Get the [`Listeners`], mostly to add more endpoints.
     pub fn endpoints(&mut self) -> &mut Listeners {
@@ -364,7 +380,14 @@ where
             }
         });
 
+        let listening = self.listening.as_ref().filter(|_| !handlers.is_empty());
+        if let Some(listening) = listening {
+            listening.send_replace(true);
+        }
         futures::future::join_all(handlers).await;
+        if let Some(listening) = listening {
+            listening.send_replace(false);
+        }
         self.listeners.cleanup();
         app_logic.cleanup().await;
     }
@@ -429,6 +452,56 @@ mod tests {
             let _ = self.0.send(session);
             None
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_listening_watch_tracks_service_lifetime() {
+        let mut service = Service::new("test".into(), HoldUntilByte);
+        service.add_tcp("127.0.0.1:0");
+        service.add_tcp("127.0.0.1:0");
+        let mut listening = service.listening_watch();
+        let second = service.listening_watch();
+        assert!(!*listening.borrow());
+
+        let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            service
+                .start_service(
+                    #[cfg(unix)]
+                    None,
+                    shutdown,
+                    1,
+                )
+                .await;
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), listening.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(*listening.borrow());
+        assert!(*second.borrow());
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
+        assert!(!*listening.borrow());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn test_listening_watch_stays_false_if_second_bind_fails() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut service = Service::new("test".into(), HoldUntilByte);
+        service.add_tcp("127.0.0.1:0");
+        service.add_tcp(&occupied.local_addr().unwrap().to_string());
+        let mut listening = service.listening_watch();
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+
+        let task = tokio::spawn(async move {
+            service.start_service(None, shutdown, 1).await;
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(listening.changed().await.is_err());
+        assert!(!*listening.borrow());
     }
 
     /// An endpoint that keeps at most one connection open.
