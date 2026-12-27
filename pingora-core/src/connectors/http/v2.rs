@@ -575,6 +575,8 @@ pub struct H2HandshakeSettings {
     pub stream_window_size: Option<u32>,
     /// Optional initial connection-level receive window size in bytes.
     /// If `None`, the default of 8MB is used.
+    /// All streams share this credit. See [`PeerOptions::max_h2_streams`](crate::upstreams::peer::PeerOptions::max_h2_streams)
+    /// for guidance on sizing it for concurrent responses.
     pub connection_window_size: Option<u32>,
 }
 
@@ -1087,43 +1089,55 @@ mod tests {
 
     #[tokio::test]
     async fn test_h2_handshake_custom_window_sizes() {
-        // Test that valid custom window sizes are accepted and handshake succeeds
+        const WINDOW: usize = super::H2_WINDOW_SIZE as usize;
         let mut settings = H2HandshakeSettings::new();
-        settings.max_streams = 100;
-        settings.stream_window_size = Some(1 << 20); // 1MiB
-        settings.connection_window_size = Some(1 << 24); // 16MiB
+        settings.max_streams = 2;
+        settings.stream_window_size = Some(WINDOW as u32);
+        settings.connection_window_size = Some(2 * WINDOW as u32);
 
         let (client, server) = tokio::io::duplex(65536);
-
-        // Spawn server side
         tokio::spawn(async move {
             let mut server_conn = h2::server::handshake(server).await.unwrap();
-            if let Some(result) = server_conn.accept().await {
+            while let Some(result) = server_conn.accept().await {
                 let (_request, mut respond) = result.unwrap();
                 let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
                 let mut stream = respond.send_response(resp, false).unwrap();
-                stream.send_data(Bytes::from("ok"), true).unwrap();
-                server_conn.graceful_shutdown();
+                stream
+                    .send_data(Bytes::from(vec![42; WINDOW]), true)
+                    .unwrap();
             }
-            // Drive the server connection until the client closes
-            while let Some(_res) = server_conn.accept().await {}
         });
 
-        // Client side - should succeed with custom window sizes
         let conn = handshake(Box::new(client), settings).await.unwrap();
+        let start_request = || async {
+            let mut stream = conn.spawn_stream().await.unwrap().unwrap();
+            let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+            request
+                .insert_header(http::header::HOST, "example.com")
+                .unwrap();
+            stream
+                .write_request_header(Box::new(request), true)
+                .unwrap();
+            stream.read_response_header().await.unwrap();
+            assert_eq!(stream.response_header().unwrap().status, 200);
+            stream
+        };
 
-        // Verify we can spawn a stream and complete a request/response cycle
-        let mut stream = conn.spawn_stream().await.unwrap().unwrap();
-        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
-        request
-            .insert_header(http::header::HOST, "example.com")
-            .unwrap();
-        stream
-            .write_request_header(Box::new(request), true)
-            .unwrap();
-
-        stream.read_response_header().await.unwrap();
-        assert_eq!(stream.response_header().unwrap().status, 200);
+        // Keep one response unread. Its data consumes connection credit even
+        // though the second stream has its own full receive window.
+        let stalled = start_request().await;
+        let mut active = start_request().await;
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut total = 0;
+            while let Some(chunk) = active.read_response_body().await.unwrap() {
+                total += chunk.len();
+            }
+            total
+        })
+        .await
+        .expect("second response stalled behind unread data");
+        assert_eq!(received, WINDOW);
+        drop(stalled);
     }
 
     /// `spawn_stream()` must return `Ok(None)` when the server sends
