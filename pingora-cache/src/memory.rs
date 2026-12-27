@@ -140,11 +140,15 @@ impl CompleteHit {
                 format!("seek start out of range {start} >= {}", self.body.len()),
             );
         }
-        self.range_start = start;
-        if let Some(end) = end {
-            // end over the actual last byte is allowed, we just need to return the actual bytes
-            self.range_end = std::cmp::min(self.body.len(), end);
+        let range_end = end.map_or(self.body.len(), |end| std::cmp::min(self.body.len(), end));
+        if range_end < start {
+            return Error::e_explain(
+                ErrorType::InternalError,
+                format!("seek end out of range {range_end} < {start}"),
+            );
         }
+        self.range_start = start;
+        self.range_end = range_end;
         // seek resets read so that one handler can be used for multiple ranges
         self.done = false;
         Ok(())
@@ -591,6 +595,24 @@ mod test {
         assert_eq!("1", data);
         let data = hit_handler.read_body().await.unwrap();
         assert!(data.is_none());
+
+        // seeking with end=None resets range_end to the end of the body
+        assert!(hit_handler.seek(6, None).is_ok());
+        let data = hit_handler.read_body().await.unwrap().unwrap();
+        assert_eq!("est2", data);
+        let data = hit_handler.read_body().await.unwrap();
+        assert!(data.is_none());
+
+        assert!(hit_handler.seek(4, Some(5)).is_ok());
+        assert!(hit_handler.seek(0, None).is_ok());
+        let data = hit_handler.read_body().await.unwrap().unwrap();
+        assert_eq!("test1test2", data);
+
+        // end before start returns an error instead of panicking on read
+        assert!(hit_handler.seek(6, Some(3)).is_err());
+        assert!(hit_handler.seek(0, Some(4)).is_ok());
+        let data = hit_handler.read_body().await.unwrap().unwrap();
+        assert_eq!("test", data);
     }
 
     #[tokio::test]
