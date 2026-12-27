@@ -145,11 +145,17 @@ where
         }
 
         value.order = self.order.fetch_add(1, Relaxed);
-        if self.shard(&key).lock().put(key, value).is_some() {
-            // replaced
-            return Vec::new();
-        }
-        if self.len.fetch_add(1, Relaxed) + 1 > self.size {
+        let new_len = {
+            let mut shard = self.shard(&key).lock();
+            if shard.put(key, value).is_some() {
+                // replaced
+                return Vec::new();
+            }
+            // Update `len` under the shard lock so a concurrent `pop` cannot
+            // observe the new entry and decrement `len` before this increment.
+            self.len.fetch_add(1, Relaxed) + 1
+        };
+        if new_len > self.size {
             return self.evict_lru();
         }
         Vec::new()
@@ -162,8 +168,11 @@ where
     }
 
     pub fn pop(&self, key: &K) -> Option<Node<T>> {
-        let popped = self.shard(key).lock().pop(key);
+        let mut shard = self.shard(key).lock();
+        let popped = shard.pop(key);
         if popped.is_some() {
+            // Update `len` under the shard lock so `evict_lru` and concurrent
+            // `put` calls never observe a stale count for this shard.
             self.len.fetch_sub(1, Relaxed);
         }
         popped
