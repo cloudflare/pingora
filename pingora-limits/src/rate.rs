@@ -151,32 +151,28 @@ impl Rate {
             // no need to reset
             return past_ms;
         }
+        self.try_reset(last_reset, now, past_ms);
+        past_ms
+    }
+
+    fn try_reset(&self, last_reset: u64, now: u64, past_ms: u64) {
         let red_or_blue = self.red_or_blue();
-        match self.last_reset_time.compare_exchange(
-            last_reset,
-            now,
-            Ordering::SeqCst,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                // first clear the previous slot
-                self.previous(red_or_blue).reset();
-                // then flip the flag to tell others to use the reset slot
-                self.red_or_blue.store(!red_or_blue, Ordering::SeqCst);
-                // if current time is beyond 2 intervals, the data stored in the previous slot
-                // is also stale, we should clear that too
-                if past_ms >= self.reset_interval_ms * 2 {
-                    // Note that this is the previous one now because we just flipped self.red_or_blue
-                    self.current(red_or_blue).reset();
-                }
-            }
-            Err(new) => {
-                // another thread beats us to it
-                assert!(new >= now.saturating_sub(1000)); // double check that the new timestamp looks right
+        if self
+            .last_reset_time
+            .compare_exchange(last_reset, now, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+        {
+            // first clear the previous slot
+            self.previous(red_or_blue).reset();
+            // then flip the flag to tell others to use the reset slot
+            self.red_or_blue.store(!red_or_blue, Ordering::SeqCst);
+            // if current time is beyond 2 intervals, the data stored in the previous slot
+            // is also stale, we should clear that too
+            if past_ms >= self.reset_interval_ms * 2 {
+                // Note that this is the previous one now because we just flipped self.red_or_blue
+                self.current(red_or_blue).reset();
             }
         }
-
-        past_ms
     }
 
     /// Get the current rate as calculated with the given closure. This closure
@@ -293,6 +289,16 @@ mod tests {
         // another thread read the clock after us and stored its reset time first
         r.last_reset_time.store(1_000, Ordering::SeqCst);
         assert_eq!(r.observe(&1, 2), 5);
+    }
+
+    #[test]
+    fn test_delayed_reset_winner_does_not_panic() {
+        let r = Rate::new(Duration::from_secs(1));
+        // Simulate a winning thread that read `now = 1_000`, stalled for
+        // over a second, and published it after this thread read `now = 2_500`.
+        r.last_reset_time.store(1_000, Ordering::SeqCst);
+        r.try_reset(0, 2_500, 2_500);
+        assert_eq!(r.last_reset_time.load(Ordering::SeqCst), 1_000);
     }
 
     #[test]
