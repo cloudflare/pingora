@@ -540,6 +540,16 @@ pub struct PeerOptions {
     #[cfg(feature = "s2n")]
     pub max_blinding_delay: Option<u32>,
     /// How many concurrent h2 streams are allowed in the same connection.
+    ///
+    /// Increasing this limit does not increase the connection receive window.
+    /// Unread response bodies can exhaust that shared window and stall other
+    /// streams, even when those streams have receive credit left.
+    ///
+    /// To allow one full window per stream, set [`Self::h2_connection_window_size`]
+    /// to the stream window times this limit, subject to the HTTP/2 maximum
+    /// of 2^31 - 1 bytes. For example, 16 streams with 1 MiB windows need a
+    /// 16 MiB connection window. Larger windows allow more buffered data per
+    /// connection, so choose both limits with the memory budget in mind.
     pub max_h2_streams: usize,
     /// Initial per-stream H2 receive window size in bytes.
     /// If `None`, the default of 8MB is used.
