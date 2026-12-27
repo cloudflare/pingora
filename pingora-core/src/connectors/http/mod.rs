@@ -34,8 +34,9 @@ pub mod v2;
 /// allows only HTTP/1 and does not use a custom ALPN.
 ///
 /// Such a connect can be dropped, for example once the client it serves has gone: the dials run
-/// in their own tasks, and a dropped waiter passes on any connection handed to it. Only a pooled
-/// connection that it was taking from the idle pool before it queued is closed. Dropping a connect
+/// in their own tasks, and a dropped request passes on any connection that was handed to it or
+/// that it was taking from the idle pool. A connection whose idle timeout has run out is closed
+/// instead, except that a new one can still serve the next waiting request. Dropping a connect
 /// without admission can close a connection in the middle of its handshake.
 pub fn admission_applies<P: Peer>(peer: &P) -> bool {
     peer.get_peer_options().is_some_and(|o| {

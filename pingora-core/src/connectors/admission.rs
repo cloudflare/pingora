@@ -131,8 +131,9 @@
 //! [`TransportConnector::new_stream`]: super::TransportConnector::new_stream
 
 use super::{
-    admission_dial, l4, l4::BindTo, pool_put, pool_stream, stream_matches_peer, take_pooled, tls,
-    tls::TlsConnector, IdleWatch, PoolCallback, PooledStream, PreferredHttpVersion,
+    admission_dial, idle_expired, l4, l4::BindTo, pool_put, pool_stream, stream_matches_peer,
+    test_reusable_stream, tls, tls::TlsConnector, usable_for, IdleWatch, PoolCallback,
+    PooledStream, PreferredHttpVersion,
 };
 use crate::offload::OffloadRuntime;
 use crate::protocols::Stream;
@@ -631,7 +632,9 @@ struct Waiter {
 
 /// What a waiter receives. Whoever sends it has already removed the waiter from its queue.
 enum Handoff {
-    Stream(Stream, ServedFrom),
+    /// A released or dialed stream, with the idle deadline it keeps if this waiter is cancelled
+    /// before it takes the stream.
+    Stream(Stream, ServedFrom, Option<Instant>),
     Failed(Box<Error>),
     /// A connection that went into the idle pool while this waiter waited, taken out for it.
     Pooled(PooledStream),
@@ -1155,9 +1158,15 @@ impl State {
     }
 
     /// Hands `stream` to the oldest waiter of a group whose request still waits, or returns it.
-    fn serve_oldest(&mut self, key: GroupKey, stream: Stream, from: ServedFrom) -> Option<Stream> {
-        match self.send_oldest(key, Handoff::Stream(stream, from)) {
-            Some(Handoff::Stream(stream, _)) => Some(stream),
+    fn serve_oldest(
+        &mut self,
+        key: GroupKey,
+        stream: Stream,
+        from: ServedFrom,
+        deadline: Option<Instant>,
+    ) -> Option<Stream> {
+        match self.send_oldest(key, Handoff::Stream(stream, from, deadline)) {
+            Some(Handoff::Stream(stream, ..)) => Some(stream),
             _ => None,
         }
     }
@@ -1355,37 +1364,31 @@ impl Admission {
         }
     }
 
-    /// Hands a released `stream` to the oldest waiter for `key`, or puts it in the idle pool.
+    /// Hands a released `stream` to the oldest waiter for `key`, or puts it in the idle pool
+    /// until its idle `deadline`. The caller closes a stream whose deadline has passed instead.
     #[inline]
     pub(super) fn release(
         self: &Arc<Self>,
         runtime: &Handle,
         key: u64,
         stream: Stream,
-        idle_timeout: Option<Duration>,
+        deadline: Option<Instant>,
     ) {
         // A stale zero only sends the stream through the pool, where `after_pooled` finds the
         // waiter.
         let shards = self.waiting_shards(key, Ordering::Relaxed);
         if !shards.is_empty() {
-            return self.hand_off(
-                runtime,
-                key,
-                stream,
-                ServedFrom::Released,
-                idle_timeout,
-                shards,
-            );
+            return self.hand_off(runtime, key, stream, ServedFrom::Released, deadline, shards);
         }
         pool_stream(
             &self.pool,
             runtime,
             stream,
             key,
-            idle_timeout,
+            deadline,
             &self.keepalive_pool_callback,
         );
-        self.after_pooled(runtime, key, idle_timeout, None);
+        self.after_pooled(runtime, key, None);
     }
 
     /// The shards with waiters counted in the slot of `key`, if any request of this connector
@@ -1401,19 +1404,13 @@ impl Admission {
     /// A connection put in the pool under the lock of shard `pooled_in` needs no hand-off there:
     /// a request that queues in that shard later looks in the pool first.
     #[inline]
-    fn after_pooled(
-        self: &Arc<Self>,
-        runtime: &Handle,
-        key: u64,
-        idle_timeout: Option<Duration>,
-        pooled_in: Option<usize>,
-    ) {
+    fn after_pooled(self: &Arc<Self>, runtime: &Handle, key: u64, pooled_in: Option<usize>) {
         // See `counters` for why this read cannot miss a waiter.
         let shards = self
             .waiting_shards(key, Ordering::SeqCst)
             .without(pooled_in);
         if !shards.is_empty() {
-            self.nudge(runtime, key, idle_timeout, shards);
+            self.nudge(runtime, key, shards);
         }
     }
 
@@ -1426,43 +1423,52 @@ impl Admission {
         key: u64,
         mut stream: Stream,
         from: ServedFrom,
-        idle_timeout: Option<Duration>,
+        deadline: Option<Instant>,
         shards: ShardSet,
     ) {
         let group = (self.connector, key);
         let mut shards = shards.starting_at_random().peekable();
         let (watch, pooled_in) = loop {
             let Some(shard) = shards.next() else {
-                break (self.pool_unwatched(key, stream), None);
+                break (self.pool_unwatched(key, stream, deadline), None);
             };
             let mut state = self.core.shards[shard].lock();
-            let Some(unserved) = state.serve_oldest(group, stream, from) else {
+            let Some(unserved) = state.serve_oldest(group, stream, from, deadline) else {
                 state.tidy(group);
                 return;
             };
             if shards.peek().is_none() {
-                let watch = self.pool_unwatched(key, unserved);
+                let watch = self.pool_unwatched(key, unserved, deadline);
                 state.tidy(group);
                 break (watch, Some(shard));
             }
             stream = unserved;
             state.tidy(group);
         };
-        if let Some(watch) = watch {
-            watch.spawn(runtime, idle_timeout, &self.keepalive_pool_callback);
+        if let Ok(watch) = watch {
+            watch.spawn(runtime, &self.keepalive_pool_callback);
             // Waiters in the other shards, of a group for `key` in another scope.
-            self.after_pooled(runtime, key, idle_timeout, pooled_in);
+            self.after_pooled(runtime, key, pooled_in);
         }
     }
 
     /// Puts a stream nobody waits for in the idle pool and returns its idle watch, to spawn after
     /// unlocking. Under a shard's lock, a request that queues in that shard later looks in the
     /// pool under the same lock first, so it needs no hand-off.
-    fn pool_unwatched(&self, key: u64, stream: Stream) -> Option<IdleWatch> {
+    /// A stream whose idle `deadline` has passed is returned for the caller to drop after
+    /// unlocking, and so is one without a runtime to watch it.
+    fn pool_unwatched(
+        &self,
+        key: u64,
+        stream: Stream,
+        deadline: Option<Instant>,
+    ) -> Result<IdleWatch, Stream> {
         // The idle watch needs a runtime; a waiter dropped during runtime shutdown has none, and
         // its connection just closes.
-        Handle::try_current().ok()?;
-        Some(pool_put(&self.pool, stream, key))
+        if idle_expired(deadline) || Handle::try_current().is_err() {
+            return Err(stream);
+        }
+        Ok(pool_put(&self.pool, stream, key, deadline))
     }
 
     /// Hands a connection that went into the idle pool while requests waited for `key` in
@@ -1471,13 +1477,7 @@ impl Admission {
     /// shard from taking it first. A request that finds it in the pool before it queues, or that
     /// queues in another shard meanwhile, still takes it.
     #[cold]
-    fn nudge(
-        self: &Arc<Self>,
-        runtime: &Handle,
-        key: u64,
-        idle_timeout: Option<Duration>,
-        shards: ShardSet,
-    ) {
+    fn nudge(self: &Arc<Self>, runtime: &Handle, key: u64, shards: ShardSet) {
         let group = (self.connector, key);
         for shard in shards.starting_at_random() {
             let mut state = self.core.shards[shard].lock();
@@ -1493,7 +1493,7 @@ impl Admission {
             state.tidy(group);
             drop(state);
             if let Some(pooled) = unsent {
-                self.repool(runtime, key, pooled, idle_timeout);
+                self.repool(runtime, key, pooled);
             }
             return;
         }
@@ -1501,13 +1501,7 @@ impl Admission {
 
     /// Hands `pooled`, taken out of the idle pool, to the oldest waiter for `key`, or returns it
     /// to the pool.
-    fn pass_on(
-        self: &Arc<Self>,
-        runtime: &Handle,
-        key: u64,
-        mut pooled: PooledStream,
-        idle_timeout: Option<Duration>,
-    ) {
+    fn pass_on(self: &Arc<Self>, runtime: &Handle, key: u64, mut pooled: PooledStream) {
         let group = (self.connector, key);
         // A stale zero only sends the stream through the pool, as in `release`.
         for shard in self
@@ -1523,63 +1517,83 @@ impl Admission {
                 None => return,
             }
         }
-        self.repool(runtime, key, pooled, idle_timeout);
+        self.repool(runtime, key, pooled);
     }
 
-    /// Releases the stream in `pooled` again once the idle watch lets go of it, which it does
-    /// asynchronously. A runtime that has shut down drops the task at once, and the connection
-    /// closes with it.
-    fn repool(
-        self: &Arc<Self>,
-        runtime: &Handle,
-        key: u64,
-        pooled: PooledStream,
-        idle_timeout: Option<Duration>,
-    ) {
+    /// Returns a pooled stream whose handoff did not complete to waiters or the idle pool, once
+    /// any read poll that holds it ends. Runs on `runtime` and keeps the stream's idle deadline.
+    fn repool(self: &Arc<Self>, runtime: &Handle, key: u64, pooled: PooledStream) {
         let admission = self.clone();
         let release_on = runtime.clone();
         runtime.spawn(async move {
-            if let Some(stream) = pooled.lock().await.take() {
-                admission.release(&release_on, key, stream, idle_timeout);
+            let Some(mut stream) = pooled.take_unexpired().await else {
+                return;
+            };
+            if test_reusable_stream(&mut stream, &admission.unexpected_data_conn_count) {
+                admission.release(&release_on, key, stream, pooled.deadline);
             }
         });
     }
 
-    /// Takes the stream out of `pooled` for a waiting request, like [`take_pooled`], unless
-    /// `deadline` passes first. A request that does not take the connection, or is dropped
-    /// meanwhile, passes it on rather than closing it.
-    async fn take_for<P: Peer + Send + Sync>(
+    /// Takes the stream out of `pooled`, which the idle pool returned, if it is still usable
+    /// for `peer`.
+    ///
+    /// This only waits when it overlaps a read poll of the connection's idle watch, and then
+    /// until `deadline` at most. A request that does not get the connection by then, or is
+    /// dropped while it waits, passes it on rather than closing it.
+    pub(super) async fn take_for<P: Peer + Send + Sync>(
         self: &Arc<Self>,
-        runtime: &Handle,
         pooled: PooledStream,
         peer: &P,
         deadline: Option<Instant>,
     ) -> Took {
-        let key = peer.reuse_hash();
+        match pooled.try_take_unexpired() {
+            Ok(taken) => self.took(taken, peer),
+            Err(_) => self.take_after_read_poll(pooled, peer, deadline).await,
+        }
+    }
+
+    /// [`Self::take_for`] once the read poll that holds `pooled` ends, unless `deadline` passes
+    /// first.
+    #[cold]
+    async fn take_after_read_poll<P: Peer + Send + Sync>(
+        self: &Arc<Self>,
+        pooled: PooledStream,
+        peer: &P,
+        deadline: Option<Instant>,
+    ) -> Took {
         let mut taking = Taking {
             admission: self,
-            runtime,
-            key,
-            pooled: Some(pooled.clone()),
-            idle_timeout: peer.idle_timeout(),
+            runtime: pingora_runtime::current_handle(),
+            key: peer.reuse_hash(),
+            pooled,
+            armed: true,
         };
-        let take = take_pooled(pooled, peer, &self.unexpected_data_conn_count);
-        let stream = match deadline {
+        let take = taking.pooled.take_unexpired();
+        let taken = match deadline {
             None => take.await,
             Some(deadline) => {
-                match time::timeout(deadline.saturating_duration_since(Instant::now()), take).await
-                {
-                    Ok(stream) => stream,
+                let left = deadline.saturating_duration_since(Instant::now());
+                match time::timeout(left, take).await {
+                    Ok(taken) => taken,
                     // `taking`, still armed, passes the connection on.
                     Err(_) => return Took::Late,
                 }
             }
         };
-        taking.pooled = None;
-        let Some(stream) = stream else {
-            return Took::Unusable;
-        };
-        Took::Stream(stream)
+        taking.armed = false;
+        self.took(taken, peer)
+    }
+
+    /// What a request got out of a pooled connection: its stream, if it is still usable for
+    /// `peer`.
+    fn took<P: Peer + Send + Sync>(&self, taken: Option<Stream>, peer: &P) -> Took {
+        let usable =
+            taken.and_then(|stream| usable_for(stream, peer, &self.unexpected_data_conn_count));
+        match usable {
+            Some(stream) => Took::Stream(stream),
+            None => Took::Unusable,
+        }
     }
 
     /// Queues waiter `id` for `key`, unless the idle pool has a connection after all. A request
@@ -1591,7 +1605,6 @@ impl Admission {
         id: u64,
         bounded: bool,
         dialer: &Arc<dyn Dialer>,
-        idle_timeout: Option<Duration>,
     ) -> Registered {
         let group_key = (self.connector, key);
         let own_scope = ScopeKey::of(adm, key);
@@ -1651,7 +1664,6 @@ impl Admission {
             id,
             rx,
             queued: true,
-            idle_timeout,
         };
         Registered::Waiting(guard, grants)
     }
@@ -1667,8 +1679,8 @@ impl Admission {
         true
     }
 
-    /// Waits for a connection to `peer` after the idle pool had none. The deadline also bounds
-    /// the wait for an idle watch to let go.
+    /// Waits for a connection to `peer` after a miss in the idle pool. The deadline also bounds
+    /// the wait for a read poll that holds a pooled connection.
     ///
     /// Returns the stream and whether it was used before.
     pub(super) async fn wait<P: Peer + Send + Sync + 'static>(
@@ -1710,7 +1722,7 @@ impl Admission {
             // A request that queues again after a connection it was handed turned out unusable
             // is not held to the waiter bound.
             let bounded = announced.is_none();
-            let registered = self.register(key, adm, id, bounded, &dialer, peer.idle_timeout());
+            let registered = self.register(key, adm, id, bounded, &dialer);
             let (pooled, from) = match registered {
                 Registered::Overflow(waiters) => {
                     self.emit(AdmissionEvent::Overflow);
@@ -1755,7 +1767,7 @@ impl Admission {
                             announced.finish(AdmissionEvent::WaitTimedOut { waited });
                             return Err(timed_out());
                         }
-                        Some(Handoff::Stream(stream, from)) => {
+                        Some(Handoff::Stream(stream, from, _)) => {
                             // Released connections get the same check as pooled ones.
                             if from == ServedFrom::Released && !stream_matches_peer(&stream, peer) {
                                 continue;
@@ -1771,13 +1783,14 @@ impl Admission {
                     }
                 }
             };
-            let took = self.take_for(&runtime, pooled, peer, deadline).await;
-            let waited = since.elapsed();
-            let (event, error) = match took {
+            match self.take_for(pooled, peer, deadline).await {
                 Took::Stream(stream) => {
                     announced
                         .get_or_insert_with(|| Announced::new(self, since))
-                        .finish(AdmissionEvent::Served { from, waited });
+                        .finish(AdmissionEvent::Served {
+                            from,
+                            waited: since.elapsed(),
+                        });
                     return Ok((stream, true));
                 }
                 // Past the deadline, an unusable connection ends the wait rather than queueing
@@ -1785,14 +1798,14 @@ impl Admission {
                 Took::Unusable if deadline.is_none_or(|deadline| Instant::now() < deadline) => {
                     continue;
                 }
-                Took::Unusable | Took::Late => {
-                    (AdmissionEvent::WaitTimedOut { waited }, timed_out())
-                }
-            };
+                Took::Unusable | Took::Late => {}
+            }
             announced
                 .get_or_insert_with(|| Announced::new(self, since))
-                .finish(event);
-            return Err(error);
+                .finish(AdmissionEvent::WaitTimedOut {
+                    waited: since.elapsed(),
+                });
+            return Err(timed_out());
         }
     }
 
@@ -1948,8 +1961,11 @@ impl Admission {
         };
         let watch = match res {
             Ok(stream) => {
-                let unserved = state.serve_oldest(group_key, stream, ServedFrom::Dialed);
-                unserved.and_then(|s| self.pool_unwatched(key, s))
+                let deadline = peer
+                    .idle_timeout()
+                    .and_then(|timeout| now.checked_add(timeout));
+                let unserved = state.serve_oldest(group_key, stream, ServedFrom::Dialed, deadline);
+                unserved.map(|s| self.pool_unwatched(key, s, deadline))
             }
             Err(_) => None,
         };
@@ -1964,14 +1980,10 @@ impl Admission {
         }
         drop(state);
 
-        if let Some(watch) = watch {
-            watch.spawn(
-                &pending.runtime,
-                peer.idle_timeout(),
-                &self.keepalive_pool_callback,
-            );
+        if let Some(Ok(watch)) = watch {
+            watch.spawn(&pending.runtime, &self.keepalive_pool_callback);
             // Waiters in the other shards, of a group for `key` in another scope.
-            self.after_pooled(&pending.runtime, key, peer.idle_timeout(), Some(shard));
+            self.after_pooled(&pending.runtime, key, Some(shard));
         }
         // Before the callback runs: the grants already count in the window.
         start_dials(grants);
@@ -2131,32 +2143,33 @@ impl Drop for Announced<'_> {
     }
 }
 
-/// A pooled connection that a request is taking. Dropping it armed, when the request is dropped
-/// or reaches its deadline while it waits for the idle watch to let go, passes the connection on.
+/// A pooled connection that a request waits to take while a read poll of its idle watch holds
+/// it. Dropping it armed, when the request is dropped or reaches its deadline first, passes the
+/// connection on.
 struct Taking<'a> {
     admission: &'a Arc<Admission>,
     /// The taking request's runtime.
-    runtime: &'a Handle,
+    runtime: Handle,
     key: u64,
-    pooled: Option<PooledStream>,
-    idle_timeout: Option<Duration>,
+    pooled: PooledStream,
+    armed: bool,
 }
 
 impl Drop for Taking<'_> {
     fn drop(&mut self) {
-        if let Some(pooled) = self.pooled.take() {
+        if self.armed {
             self.admission
-                .pass_on(self.runtime, self.key, pooled, self.idle_timeout);
+                .pass_on(&self.runtime, self.key, self.pooled.clone());
         }
     }
 }
 
-/// What came of a waiting request's take of a pooled connection.
-enum Took {
+/// What came of a request's take of a pooled connection.
+pub(super) enum Took {
     Stream(Stream),
     /// The connection was unusable, or another request had taken it.
     Unusable,
-    /// The deadline passed while the idle watch held the connection, which was passed on.
+    /// The deadline passed while a read poll held the connection, which was passed on.
     Late,
 }
 
@@ -2173,7 +2186,6 @@ struct WaitGuard {
     rx: oneshot::Receiver<Handoff>,
     /// In the queue, or handed something not yet received.
     queued: bool,
-    idle_timeout: Option<Duration>,
 }
 
 impl WaitGuard {
@@ -2207,15 +2219,19 @@ impl Drop for WaitGuard {
             return;
         }
         match self.leave() {
-            Some(Handoff::Stream(stream, from)) => {
+            Some(Handoff::Stream(stream, from, deadline)) => {
+                // A released connection stayed idle while this waiter held it. A dialed one has
+                // not served a request yet, so the next waiter may still take it: only the idle
+                // pool turns it away.
+                if from == ServedFrom::Released && idle_expired(deadline) {
+                    return;
+                }
                 let shards = self.admission.waiting_shards(self.key, Ordering::Relaxed);
-                let idle_timeout = self.idle_timeout;
                 self.admission
-                    .hand_off(&self.runtime, self.key, stream, from, idle_timeout, shards)
+                    .hand_off(&self.runtime, self.key, stream, from, deadline, shards)
             }
             Some(Handoff::Pooled(pooled)) => {
-                self.admission
-                    .pass_on(&self.runtime, self.key, pooled, self.idle_timeout)
+                self.admission.pass_on(&self.runtime, self.key, pooled);
             }
             Some(Handoff::Failed(_)) | None => {}
         }
@@ -2225,7 +2241,7 @@ impl Drop for WaitGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connectors::{ConnectorOptions, L4Connect, TransportConnector};
+    use crate::connectors::{idle_deadline, ConnectorOptions, L4Connect, TransportConnector};
     use crate::protocols::l4::socket::SocketAddr as PeerAddr;
     use crate::protocols::l4::stream::Stream as L4Stream;
     use crate::upstreams::peer::BasicPeer;
@@ -3385,19 +3401,32 @@ mod tests {
         dialer.gate.add_permits(1);
     }
 
-    /// A connection in the pool whose idle watch never runs, as on a runtime nothing drives,
-    /// and so never lets go of it.
-    async fn held_in_pool(
-        connector: &Arc<TransportConnector>,
-        plain: &BasicPeer,
-        key: u64,
-    ) -> IdleWatch {
-        let stream = connector.new_stream(plain).await.unwrap();
-        pool_put(&connector.connection_pool, stream, key)
+    #[tokio::test(start_paused = true)]
+    async fn admission_takes_a_pooled_connection_before_its_watch_starts() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Hang]);
+        let peer = peer(addr, &dialer, Some(admission(1)));
+        let key = peer.reuse_hash();
+
+        let plain = BasicPeer::new(&addr.to_string());
+        let stream = connector.new_stream(&plain).await.unwrap();
+        let id = stream.id();
+        let watch = pool_put(&connector.connection_pool, stream, key, None);
+        let adm = peer.options.connect_admission.as_ref().unwrap();
+        let (stream, reused) = connector
+            .admission
+            .wait(&peer, adm)
+            .now_or_never()
+            .expect("admission waited for the idle watcher")
+            .unwrap();
+        assert!(reused);
+        assert_eq!(stream.id(), id);
+        watch.run(&None).await;
     }
 
-    /// Waits as a request that already missed the pool: `get_stream`'s own lookup waits for an
-    /// idle watch without a deadline.
+    /// Waits as a request that already missed the pool: the lookup of `get_stream` itself has
+    /// no deadline.
     async fn wait_past_the_pool(
         connector: &Arc<TransportConnector>,
         peer: &BasicPeer,
@@ -3418,7 +3447,11 @@ mod tests {
         peer.options.total_connection_timeout = Some(Duration::from_millis(20));
         let key = peer.reuse_hash();
 
-        let watch = held_in_pool(&connector, &plain, key).await;
+        let stream = connector.new_stream(&plain).await.unwrap();
+        let id = stream.id();
+        let watch = pool_put(&connector.connection_pool, stream, key, None);
+        // A read poll of the idle watch holds the connection past the request's deadline.
+        let read_poll = watch.pooled.stream.try_lock().unwrap();
         let e = wait_past_the_pool(&connector, &peer).await.unwrap_err();
         assert_eq!(e.etype(), &ConnectTimedout);
         assert_eq!(
@@ -3428,12 +3461,13 @@ mod tests {
             )),
             1
         );
-        // The request passed the connection on, so the next request gets it once the watch lets
-        // go.
-        drop(watch);
+        // The request passed the connection on, so the next request gets it once the read poll
+        // ends.
+        drop(read_poll);
         peer.options.total_connection_timeout = Some(Duration::from_secs(5));
-        let (_s, reused) = connector.get_stream(&peer).await.unwrap();
+        let (stream, reused) = connector.get_stream(&peer).await.unwrap();
         assert!(reused);
+        assert_eq!(stream.id(), id);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3445,11 +3479,14 @@ mod tests {
         peer.options.total_connection_timeout = Some(Duration::from_millis(20));
         let key = peer.reuse_hash();
 
+        let stream = connector.new_stream(&plain).await.unwrap();
+        let id = stream.id();
         let a = enqueue(&connector, &peer).await;
-        let watch = held_in_pool(&connector, &plain, key).await;
+        let watch = pool_put(&connector.connection_pool, stream, key, None);
+        let read_poll = watch.pooled.stream.try_lock().unwrap();
         connector
             .admission
-            .after_pooled(&Handle::current(), key, None, None);
+            .after_pooled(&Handle::current(), key, None);
         let e = time::timeout(Duration::from_secs(10), a)
             .await
             .expect("the request ends by its deadline")
@@ -3463,10 +3500,11 @@ mod tests {
             )),
             1
         );
-        drop(watch);
+        drop(read_poll);
         peer.options.total_connection_timeout = Some(Duration::from_secs(5));
-        let (_s, reused) = connector.get_stream(&peer).await.unwrap();
+        let (stream, reused) = connector.get_stream(&peer).await.unwrap();
         assert!(reused);
+        assert_eq!(stream.id(), id);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3480,22 +3518,425 @@ mod tests {
         let key = peer.reuse_hash();
 
         let stream = connector.new_stream(&plain).await.unwrap();
-        let pooled: PooledStream = Arc::new(tokio::sync::Mutex::new(Some(stream)));
-        // Holding the lock keeps a waiter taking the connection, as an idle watch letting go does.
-        let held = pooled.clone().lock_owned().await;
+        let id = stream.id();
         let a = enqueue(&connector, &peer).await;
         let b = enqueue(&connector, &peer).await;
+        let watch = pool_put(&connector.connection_pool, stream, key, None);
+        let read_poll = watch.pooled.stream.try_lock().unwrap();
         connector
             .admission
-            .pass_on(&Handle::current(), key, pooled, None);
+            .after_pooled(&Handle::current(), key, None);
+        // On the paused clock this runs `a` until it waits for the read poll.
         sleep(Duration::from_millis(1)).await;
         a.abort();
         assert!(a.await.unwrap_err().is_cancelled());
-        drop(held);
-        let (_s, reused) = b.await.unwrap().unwrap();
+        drop(read_poll);
+        let (stream, reused) = b.await.unwrap().unwrap();
         assert!(reused);
+        assert_eq!(stream.id(), id);
         assert_eq!(dialer.started(), 1);
         dialer.gate.add_permits(1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pooled_connection_handed_to_a_cancelled_waiter_passes_to_the_next() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Gated]);
+        let peer = peer(addr, &dialer, Some(admission(1)));
+        let key = peer.reuse_hash();
+
+        let plain = BasicPeer::new(&addr.to_string());
+        let stream = connector.new_stream(&plain).await.unwrap();
+        let id = stream.id();
+        let a = enqueue(&connector, &peer).await;
+        let b = enqueue(&connector, &peer).await;
+        let watch = pool_put(&connector.connection_pool, stream, key, None);
+        connector
+            .admission
+            .after_pooled(&Handle::current(), key, None);
+        a.abort();
+        assert!(a.await.unwrap_err().is_cancelled());
+        let (stream, reused) = b.await.unwrap().unwrap();
+        assert!(reused);
+        assert_eq!(stream.id(), id);
+        assert_eq!(dialer.started(), 1);
+        watch.run(&None).await;
+        dialer.gate.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_handoff_closes_an_expired_pooled_connection() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Hang]);
+        let peer = peer(addr, &dialer, Some(admission(1)));
+        let key = peer.reuse_hash();
+        let plain = BasicPeer::new(&addr.to_string());
+        let stream = connector.new_stream(&plain).await.unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+
+        let waiter = enqueue(&connector, &peer).await;
+        let watch = pool_put(
+            &connector.connection_pool,
+            stream,
+            key,
+            idle_deadline(Some(Duration::ZERO)),
+        );
+        connector
+            .admission
+            .after_pooled(&Handle::current(), key, None);
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        watch.run(&None).await;
+
+        let read = tokio::time::timeout(Duration::from_secs(5), upstream.read_u8())
+            .await
+            .expect("the cancelled handoff left the expired socket open");
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(connector.connection_pool.get(&key).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_handoff_preserves_remaining_idle_timeout() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Hang, Step::Hang]);
+        let peer = peer(addr, &dialer, Some(admission(1)));
+        assert_eq!(peer.options.idle_timeout, None);
+        let key = peer.reuse_hash();
+        let plain = BasicPeer::new(&addr.to_string());
+        // A connection pooled with a 5s idle timeout is handed 4s later to a request that is
+        // cancelled before it takes it.
+        let handed_and_cancelled = || async {
+            let stream = connector.new_stream(&plain).await.unwrap();
+            let id = stream.id();
+            let waiter = enqueue(&connector, &peer).await;
+            let watch = pool_put(
+                &connector.connection_pool,
+                stream,
+                key,
+                idle_deadline(Some(Duration::from_secs(5))),
+            );
+            tokio::time::advance(Duration::from_secs(4)).await;
+            connector
+                .admission
+                .after_pooled(&Handle::current(), key, None);
+            waiter.abort();
+            assert!(waiter.await.unwrap_err().is_cancelled());
+            watch.run(&None).await;
+            // Let the spawned repool task run and return the stream to the pool.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            id
+        };
+
+        let id = handed_and_cancelled().await;
+        tokio::time::advance(Duration::from_millis(900)).await;
+        let reused = connector
+            .reused_stream(&plain)
+            .await
+            .expect("the cancelled handoff closed the pooled connection");
+        assert_eq!(reused.id(), id);
+
+        handed_and_cancelled().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            connector.reused_stream(&plain).await.is_none(),
+            "repool cleared or extended the pooled stream's original idle deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repooled_connection_keeps_its_idle_deadline_in_a_later_cancelled_handoff() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Hang, Step::Hang]);
+        let peer = peer(addr, &dialer, Some(admission(1)));
+        let key = peer.reuse_hash();
+        let plain = BasicPeer::new(&addr.to_string());
+        // A connection pooled with a 5s idle timeout is handed 4s later to request A, which is
+        // cancelled. The repool hands it to request B, which holds it for 900ms before it is
+        // cancelled too.
+        let handed_twice_and_cancelled = || async {
+            let stream = connector.new_stream(&plain).await.unwrap();
+            let id = stream.id();
+            let mut a = Box::pin(connector.get_stream(&peer));
+            assert!(futures::poll!(a.as_mut()).is_pending());
+            let watch = pool_put(
+                &connector.connection_pool,
+                stream,
+                key,
+                idle_deadline(Some(Duration::from_secs(5))),
+            );
+            tokio::time::advance(Duration::from_secs(4)).await;
+            connector
+                .admission
+                .after_pooled(&Handle::current(), key, None);
+            // Nobody else waits yet, so A passes the connection to a repool task. B queues
+            // before that task runs.
+            drop(a);
+            let mut b = Box::pin(connector.get_stream(&peer));
+            assert!(futures::poll!(b.as_mut()).is_pending());
+            watch.run(&None).await;
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert_eq!(
+                connector.admission.queued(key),
+                0,
+                "the repool handed the connection to B"
+            );
+            tokio::time::advance(Duration::from_millis(900)).await;
+            drop(b);
+            id
+        };
+
+        let id = handed_twice_and_cancelled().await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let reused = connector
+            .reused_stream(&plain)
+            .await
+            .expect("the cancelled handoffs closed the pooled connection");
+        assert_eq!(reused.id(), id);
+
+        handed_twice_and_cancelled().await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(
+            connector.reused_stream(&plain).await.is_none(),
+            "the repooled connection outlived its idle deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_handoff_from_zero_idle_waiter_keeps_live_pooled_connection() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Hang]);
+        let mut waiter_peer = peer(addr, &dialer, Some(admission(1)));
+        waiter_peer.options.idle_timeout = Some(Duration::ZERO);
+        let key = waiter_peer.reuse_hash();
+        let plain = BasicPeer::new(&addr.to_string());
+        let stream = connector.new_stream(&plain).await.unwrap();
+        let id = stream.id();
+
+        let waiter = enqueue(&connector, &waiter_peer).await;
+        let watch = pool_put(
+            &connector.connection_pool,
+            stream,
+            key,
+            idle_deadline(Some(Duration::from_secs(60))),
+        );
+        connector
+            .admission
+            .after_pooled(&Handle::current(), key, None);
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        watch.run(&None).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let reused = connector
+            .reused_stream(&plain)
+            .await
+            .expect("cancelled zero-idle waiter closed a healthy 60s pooled connection");
+        assert_eq!(reused.id(), id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_handoff_from_zero_idle_waiter_keeps_live_released_connection() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Hang]);
+        let mut waiter_peer = peer(addr, &dialer, Some(admission(1)));
+        waiter_peer.options.idle_timeout = Some(Duration::ZERO);
+        let key = waiter_peer.reuse_hash();
+        let plain = BasicPeer::new(&addr.to_string());
+        let stream = connector.new_stream(&plain).await.unwrap();
+        let id = stream.id();
+
+        let waiter = enqueue(&connector, &waiter_peer).await;
+        // The waiter is handed the connection itself and is cancelled before it takes it.
+        connector.release_stream(stream, key, Some(Duration::from_secs(60)));
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+
+        let reused = connector
+            .reused_stream(&plain)
+            .await
+            .expect("cancelled zero-idle waiter closed a healthy 60s released connection");
+        assert_eq!(reused.id(), id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_handoff_keeps_idle_timeout_of_released_connection() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Hang, Step::Hang]);
+        let peer = peer(addr, &dialer, Some(admission(1)));
+        assert_eq!(peer.options.idle_timeout, None);
+        let key = peer.reuse_hash();
+        let plain = BasicPeer::new(&addr.to_string());
+        // A request is handed a connection released with a 5s idle timeout and is dropped 4s
+        // later, before it takes it.
+        let handed_and_dropped = || async {
+            let stream = connector.new_stream(&plain).await.unwrap();
+            let id = stream.id();
+            let mut waiter = Box::pin(connector.get_stream(&peer));
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            connector.release_stream(stream, key, Some(Duration::from_secs(5)));
+            tokio::time::advance(Duration::from_secs(4)).await;
+            drop(waiter);
+            id
+        };
+
+        let id = handed_and_dropped().await;
+        tokio::time::advance(Duration::from_millis(900)).await;
+        let reused = connector
+            .reused_stream(&plain)
+            .await
+            .expect("cancelled waiter closed the released connection");
+        assert_eq!(reused.id(), id);
+
+        handed_and_dropped().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            connector.reused_stream(&plain).await.is_none(),
+            "cancelled waiter restarted or replaced the released connection's idle timeout"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn released_connection_a_cancelled_waiter_held_past_its_idle_timeout_is_not_reused() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Gated]);
+        let peer = peer(addr, &dialer, Some(admission(1)));
+        let key = peer.reuse_hash();
+        let plain = BasicPeer::new(&addr.to_string());
+        let stream = connector.new_stream(&plain).await.unwrap();
+
+        let mut a = Box::pin(connector.get_stream(&peer));
+        assert!(futures::poll!(a.as_mut()).is_pending());
+        let b = enqueue(&connector, &peer).await;
+        // A, the oldest waiter, is handed the connection and holds it past its idle timeout.
+        connector.release_stream(stream, key, Some(Duration::from_secs(1)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(a);
+        dialer.gate.add_permits(1);
+        let (_stream, reused) = b.await.unwrap().unwrap();
+        assert!(
+            !reused,
+            "a cancelled waiter passed on a connection past its idle deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_handoff_keeps_idle_timeout_of_dialed_connection() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Gated, Step::Gated]);
+        let mut peer = peer(addr, &dialer, Some(admission(1)));
+        peer.options.idle_timeout = Some(Duration::from_secs(5));
+        let key = peer.reuse_hash();
+        // A request dropped before it takes the connection its dial handed to it.
+        let dropped_after_handoff = || async {
+            let mut waiter = std::pin::pin!(connector.get_stream(&peer));
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            dialer.gate.add_permits(1);
+            until("dial served the waiter", || {
+                connector.admission.queued(key) == 0
+            })
+            .await;
+        };
+
+        dropped_after_handoff().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(
+            connector.reused_stream(&peer).await.is_some(),
+            "cancelled waiter closed the dialed connection"
+        );
+
+        dropped_after_handoff().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(
+            connector.reused_stream(&peer).await.is_none(),
+            "cancelled waiter pooled the dialed connection without its idle timeout"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_idle_dial_handed_to_a_cancelled_waiter_serves_the_next() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Gated, Step::Hang]);
+        let mut peer = peer(addr, &dialer, Some(admission(1)));
+        peer.options.idle_timeout = Some(Duration::ZERO);
+        let key = peer.reuse_hash();
+
+        let mut a = Box::pin(connector.get_stream(&peer));
+        assert!(futures::poll!(a.as_mut()).is_pending());
+        let b = enqueue(&connector, &peer).await;
+        // A's dial serves A, which is dropped before it takes the connection. The dial that
+        // then covers B never finishes.
+        dialer.gate.add_permits(1);
+        until("dial served A", || connector.admission.queued(key) == 1).await;
+        drop(a);
+        let (_stream, reused) = b
+            .await
+            .unwrap()
+            .expect("the cancelled waiter closed a dial no request had used");
+        assert!(!reused);
+    }
+
+    #[tokio::test]
+    async fn cancelled_handoff_drops_dirty_pooled_connection_before_next_waiter() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Gated]);
+        let peer = peer(addr, &dialer, Some(admission(1)));
+        let key = peer.reuse_hash();
+        let plain = BasicPeer::new(&addr.to_string());
+        let stream = connector.new_stream(&plain).await.unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+
+        // Server sends unexpected data while the stream is still idle, before handoff.
+        upstream.write_all(b"x").await.unwrap();
+        // Wait briefly for loopback delivery into the kernel recv buffer.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut waiter_a = Box::pin(connector.get_stream(&peer));
+        assert!(futures::poll!(waiter_a.as_mut()).is_pending());
+        let watch = pool_put(
+            &connector.connection_pool,
+            stream,
+            key,
+            idle_deadline(Some(Duration::from_secs(60))),
+        );
+        connector
+            .admission
+            .after_pooled(&Handle::current(), key, None);
+        // Drop waiter_a synchronously (spawning repool), then queue waiter_b before repool runs.
+        drop(waiter_a);
+        let mut waiter_b = std::pin::pin!(connector.get_stream(&peer));
+        assert!(futures::poll!(waiter_b.as_mut()).is_pending());
+        watch.run(&None).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Unblock the dial so waiter_b gets a fresh connection if the dirty socket was dropped.
+        dialer.gate.add_permits(1);
+        let (_stream, reused) = waiter_b.await.unwrap();
+        assert!(
+            !reused,
+            "repool handed a connection with unexpected data directly to the next waiter"
+        );
+        assert_eq!(connector.unexpected_data_connection_count(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3554,6 +3995,49 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn zero_idle_release_is_not_handed_to_a_waiter() {
+        let addr = upstream().await;
+        let (connector, _events) = connector(None);
+        let dialer = ScriptedDialer::new([Step::Gated]);
+        let mut peer = peer(addr, &dialer, Some(admission(1)));
+        peer.options.idle_timeout = Some(Duration::ZERO);
+        let plain = BasicPeer::new(&addr.to_string());
+        let stream = connector.new_stream(&plain).await.unwrap();
+        let waiter = enqueue(&connector, &peer).await;
+
+        connector.release_stream(stream, peer.reuse_hash(), Some(Duration::ZERO));
+        dialer.gate.add_permits(1);
+        let (_stream, reused) = waiter.await.unwrap().unwrap();
+        assert!(!reused);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unclaimed_zero_idle_dial_does_not_evict_live_connection() {
+        let addr = upstream().await;
+        let (connector, events) = connector_with(ConnectorOptions::new(1));
+        let dialer = ScriptedDialer::new([Step::Gated]);
+        let mut peer = peer(addr, &dialer, Some(admission(1)));
+        peer.options.idle_timeout = Some(Duration::ZERO);
+        let key = peer.reuse_hash();
+        let waiter = enqueue(&connector, &peer).await;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+
+        let plain = BasicPeer::new(&addr.to_string());
+        let live = connector.new_stream(&plain).await.unwrap();
+        let live_id = live.id();
+        connector.release_stream(live, key, Some(Duration::from_secs(60)));
+        dialer.gate.add_permits(1);
+        until("dial finished", || !connector.admission.has_state(key)).await;
+        assert_eq!(outcomes(&events), [DialOutcome::Ok]);
+        let reused = connector
+            .reused_stream(&peer)
+            .await
+            .expect("unclaimed dial evicted the live socket");
+        assert_eq!(reused.id(), live_id);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn connection_pooled_while_queueing_goes_to_the_waiter() {
         let addr = upstream().await;
         let plain_dialer = ScriptedDialer::new([]);
@@ -3576,7 +4060,7 @@ mod tests {
         );
         connector
             .admission
-            .after_pooled(&Handle::current(), key, None, None);
+            .after_pooled(&Handle::current(), key, None);
         let (_s, reused) = waiter.await.unwrap().unwrap();
         assert!(reused);
         dialer.gate.add_permits(1);
@@ -3605,7 +4089,7 @@ mod tests {
         );
         connector
             .admission
-            .after_pooled(&Handle::current(), key, None, None);
+            .after_pooled(&Handle::current(), key, None);
         // A newer request that looks in the pool before the waiter runs finds it empty.
         let (_newer, reused) = connector.get_stream(&plain).await.unwrap();
         assert!(!reused);

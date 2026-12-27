@@ -42,7 +42,7 @@ const RESOLUTION_DURATION: Duration = Duration::from_millis(RESOLUTION_MS);
 // round to the NEXT timestamp based on the resolution
 #[inline]
 fn round_to(raw: u128, resolution: u128) -> u128 {
-    raw - 1 + resolution - (raw - 1) % resolution
+    raw.div_ceil(resolution) * resolution
 }
 // millisecond resolution as most
 #[derive(PartialEq, PartialOrd, Eq, Ord, Clone, Copy, Debug)]
@@ -266,6 +266,7 @@ mod tests {
 
     #[test]
     fn test_round() {
+        assert_eq!(round_to(0, 10), 0);
         assert_eq!(round_to(30, 10), 30);
         assert_eq!(round_to(31, 10), 40);
         assert_eq!(round_to(29, 10), 30);
