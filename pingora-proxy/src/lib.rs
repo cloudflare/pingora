@@ -2235,7 +2235,10 @@ where
                 .on_connection_reuse(&mut session, &mut ctx, prev_ctx);
         }
 
-        self.process_request(session, ctx).await
+        // Boxed so that this future stays small. On a reused HTTP/1 connection it spends the
+        // keep-alive idle time waiting in `handle_new_request`, and without the box it would be
+        // sized for all of `process_request` for that whole wait.
+        Box::pin(self.process_request(session, ctx)).await
     }
 
     async fn http_cleanup(&self) {
@@ -2697,6 +2700,33 @@ mod tests {
         session.enable_retry_buffering();
         while session.read_request_body().await.unwrap().is_some() {}
         session
+    }
+
+    /// A reused HTTP/1 connection waits for its next request inside `process_new_http`, so the
+    /// size of that future is what every idle keep-alive connection holds. Request processing is
+    /// boxed separately and must not count towards it.
+    #[test]
+    fn an_idle_connection_holds_only_the_request_read() {
+        // About 3 KB with the box at the time of writing, and about 9.5 KB with `process_request`
+        // awaited inline. If a toolchain or session change trips this while `process_request` is
+        // still boxed, measure both sizes again and set the limit between them.
+        const IDLE_FUTURE_LIMIT: usize = 4096;
+
+        let proxy = Arc::new(http_proxy(
+            &Arc::new(ServerConf::default()),
+            DefaultRetryProxy,
+        ));
+        let socket = StaticVirtualSocket::new(b"", Arc::new(Mutex::new(Vec::new())));
+        let stream = L4Stream::from(VirtualSocketStream::new(Box::new(socket)));
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+
+        let waiting = proxy.process_new_http(HttpSession::new_http1(Box::new(stream)), &shutdown);
+
+        let size = std::mem::size_of_val(&*waiting);
+        assert!(
+            size <= IDLE_FUTURE_LIMIT,
+            "an idle connection holds a {size}-byte future, over {IDLE_FUTURE_LIMIT}"
+        );
     }
 
     #[tokio::test]
@@ -3755,6 +3785,39 @@ mod tests {
                 written.starts_with(b"HTTP/1.1 500 "),
                 "the connected client did not get an error response: {written:?}"
             );
+        }
+
+        // A deadline that expired against the upstream is a 504 (RFC 9110 section 15.6.6). Other
+        // upstream failures, and the same timeouts on the downstream side, keep their mapping.
+        #[tokio::test]
+        async fn upstream_timeouts_default_to_504() {
+            for etype in [
+                ErrorType::ConnectTimedout,
+                ErrorType::TLSHandshakeTimedout,
+                ErrorType::ReadTimedout,
+                ErrorType::WriteTimedout,
+            ] {
+                let error = Error::explain(etype.clone(), "upstream deadline").into_up();
+                let (code, written) =
+                    connected_fail_to_proxy_outcome("/fail-to-proxy-upstream-timeout", true, error)
+                        .await;
+                assert_eq!(code, 504, "{etype:?}");
+                assert!(
+                    written.starts_with(b"HTTP/1.1 504 "),
+                    "{etype:?}: {written:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn other_upstream_failures_stay_502() {
+            for etype in [ErrorType::ConnectRefused, ErrorType::ConnectError] {
+                let error = Error::explain(etype.clone(), "upstream broken").into_up();
+                let (code, _) =
+                    connected_fail_to_proxy_outcome("/fail-to-proxy-upstream-broken", true, error)
+                        .await;
+                assert_eq!(code, 502, "{etype:?}");
+            }
         }
     }
 

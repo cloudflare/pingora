@@ -2388,7 +2388,12 @@ impl ProxyHttp for ExampleProxyCache {
             HTTPStatus(code) => *code,
             _ => {
                 match e.esource() {
-                    ErrorSource::Upstream => 502,
+                    ErrorSource::Upstream => match e.etype() {
+                        ConnectTimedout | TLSHandshakeTimedout | ReadTimedout | WriteTimedout => {
+                            504
+                        }
+                        _ => 502,
+                    },
                     ErrorSource::Downstream => {
                         match e.etype() {
                             WriteError | ReadError | ConnectionClosed => {

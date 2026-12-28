@@ -19,6 +19,7 @@ use log::{debug, warn};
 use parking_lot::Mutex;
 use pingora_timeout::{sleep, timeout};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -51,6 +52,26 @@ impl ConnectionMeta {
     }
 }
 
+/// Outcome returned by a caller-provided idle observer passed to [`ConnectionPool::idle_poll_with`].
+pub enum IdlePollOutcome<T> {
+    /// A checkout or an eviction already took the connection out of the pool, so the watch ends
+    /// without touching the pool.
+    ///
+    /// Return this only after [`ConnectionPool::get`] has handed the connection out or the pool
+    /// has evicted it. A connection that is still pooled would stay there with nothing to close
+    /// it on timeout or EOF. To give up a connection that is still pooled, return
+    /// [`Self::TimedOut`] or [`Self::Read`] instead.
+    Unavailable,
+    /// The connection's idle timeout elapsed.
+    ///
+    /// Carries a guard keeping the connection's ID reserved until it is removed from the pool.
+    TimedOut(T),
+    /// The idle read completed with EOF, unexpected data, or an I/O error.
+    ///
+    /// Carries a guard keeping the connection's ID reserved until it is removed from the pool.
+    Read(T, io::Result<usize>),
+}
+
 struct PoolConnection<S> {
     pub notify_use: oneshot::Sender<bool>,
     pub connection: S,
@@ -65,9 +86,8 @@ impl<S> PoolConnection<S> {
     }
 
     pub fn release(self) -> S {
-        // notify the idle watcher to release the connection
+        // Notify the idle watcher that the connection was checked out.
         let _ = self.notify_use.send(true);
-        // wait for the watcher to release
         self.connection
     }
 }
@@ -328,24 +348,48 @@ impl<S> ConnectionPool<S> {
     /// Returns `true` if the connection was evicted from the pool, and `false` otherwise.
     pub async fn idle_poll<Stream>(
         &self,
-        connection: impl DerefMut<Target = Stream>,
+        mut connection: impl DerefMut<Target = Stream>,
         meta: &ConnectionMeta,
-        timeout: Option<Duration>,
+        timeout_duration: Option<Duration>,
         notify_evicted: Arc<Notify>,
         watch_use: oneshot::Receiver<bool>,
     ) -> bool
     where
         Stream: AsyncRead + Unpin + Send,
     {
+        self.idle_poll_with(meta, notify_evicted, watch_use, async move {
+            match read_with_timeout(&mut *connection, timeout_duration).await {
+                Some(result) => IdlePollOutcome::Read(connection, result),
+                None => IdlePollOutcome::TimedOut(connection),
+            }
+        })
+        .await
+    }
+
+    /// Watch a pooled connection with a caller-provided read and timeout future.
+    ///
+    /// On timeout, EOF, incoming data, or I/O error, `observe_idle` returns a guard that keeps
+    /// the connection's ID reserved until it is removed from the pool. It returns
+    /// [`IdlePollOutcome::Unavailable`] only once a checkout or an eviction has taken the
+    /// connection out of the pool. The future is cancelled when the connection is checked out or
+    /// evicted. Returns `true` for eviction; a connection that was
+    /// checked out does not count as evicted.
+    pub async fn idle_poll_with<T>(
+        &self,
+        meta: &ConnectionMeta,
+        notify_evicted: Arc<Notify>,
+        mut watch_use: oneshot::Receiver<bool>,
+        observe_idle: impl Future<Output = IdlePollOutcome<T>>,
+    ) -> bool {
         // Reuse this same Notified future in the watch_use branch: notify_one()
         // may deliver the wakeup to an already-polled future, so creating a new
         // notified() future after watch_use resolves could miss the eviction.
         let evicted = notify_evicted.notified();
         tokio::pin!(evicted);
 
-        let read_result = tokio::select! {
+        let observed = tokio::select! {
             biased;
-            event = watch_use => {
+            event = &mut watch_use => {
                 return match event {
                     Ok(_) => {
                         debug!("idle connection is being picked up");
@@ -365,24 +409,39 @@ impl<S> ConnectionPool<S> {
                 // TODO: gracefully close the connection?
                 return true
             },
-            read_result = read_with_timeout(connection , timeout) => read_result
+            observed = observe_idle => observed,
         };
-
-        match read_result {
-            Ok(n) => {
-                if n > 0 {
-                    warn!("Data received on idle client connection, close it");
-                } else {
-                    debug!("Peer closed the idle connection or timeout");
-                }
+        let connection = match observed {
+            IdlePollOutcome::Unavailable => {
+                // A checkout or an eviction took the connection after `select!`
+                // polled their signals. As in the `watch_use` branch, a
+                // connection that was picked up is not an eviction, even if
+                // the LRU had already chosen it.
+                return watch_use.try_recv().is_err() && evicted.now_or_never().is_some();
             }
-
-            Err(e) => {
-                debug!("error with the idle connection, close it {:?}", e);
+            IdlePollOutcome::TimedOut(connection) => {
+                debug!("idle connection timed out");
+                connection
+            }
+            IdlePollOutcome::Read(connection, read_result) => {
+                match read_result {
+                    Ok(n) => {
+                        if n > 0 {
+                            warn!("Data received on idle client connection, close it");
+                        } else {
+                            debug!("Peer closed the idle connection");
+                        }
+                    }
+                    Err(e) => {
+                        debug!("error with the idle connection, close it {:?}", e);
+                    }
+                }
+                connection
             }
         };
         // connection terminated from either peer or timer
         self.pop_closed(meta);
+        drop(connection);
         false
     }
 
@@ -447,7 +506,7 @@ impl<S> ConnectionPool<S> {
 async fn read_with_timeout<S>(
     mut connection: impl DerefMut<Target = S>,
     timeout_duration: Option<Duration>,
-) -> io::Result<usize>
+) -> Option<io::Result<usize>>
 where
     S: AsyncRead + Unpin + Send,
 {
@@ -455,13 +514,13 @@ where
     let read_event = connection.read(&mut buf[..]);
     match timeout_duration {
         Some(d) => match timeout(d, read_event).await {
-            Ok(res) => res,
+            Ok(res) => Some(res),
             Err(e) => {
                 debug!("keepalive timeout {:?} reached, {:?}", d, e);
-                Ok(0)
+                None
             }
         },
-        _ => read_event.await,
+        None => Some(read_event.await),
     }
 }
 
@@ -478,6 +537,65 @@ mod tests {
 
     fn pool_contains<S>(pool: &ConnectionPool<S>, key: GroupKey) -> bool {
         pool.pools.contains_key(&key)
+    }
+
+    #[tokio::test]
+    async fn test_idle_poll_leaves_replacement_when_checkout_wins() {
+        let pool = ConnectionPool::new(2);
+        let meta = ConnectionMeta::new(101, 1);
+        let (notify_evicted, watch_use) = pool.put(&meta, "old");
+
+        let evicted = pool
+            .idle_poll_with(&meta, notify_evicted, watch_use, async {
+                // The watcher has polled the notifications. Checkout then wins
+                // before the watcher acquires the stream for another read poll.
+                assert_eq!(pool.get(&meta.key), Some("old"));
+                drop(pool.put(&meta, "replacement"));
+                IdlePollOutcome::<()>::Unavailable
+            })
+            .await;
+        assert!(!evicted);
+        assert_eq!(pool.get(&meta.key), Some("replacement"));
+    }
+
+    #[tokio::test]
+    async fn test_idle_poll_reports_eviction_when_observer_returns_unavailable() {
+        let pool = ConnectionPool::new(1);
+        let meta1 = ConnectionMeta::new(101, 1);
+        let meta2 = ConnectionMeta::new(202, 2);
+        let (notify_evicted, watch_use) = pool.put(&meta1, "old");
+
+        let evicted = pool
+            .idle_poll_with(&meta1, notify_evicted, watch_use, async {
+                // The watcher already polled notifications; eviction then fires
+                // before the observer completes as unavailable.
+                drop(pool.put(&meta2, "new"));
+                IdlePollOutcome::<()>::Unavailable
+            })
+            .await;
+        assert!(
+            evicted,
+            "eviction should be reported when observer returns unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_idle_poll_reports_reuse_when_checkout_takes_evicted_connection() {
+        let pool = ConnectionPool::new(1);
+        let meta = ConnectionMeta::new(101, 1);
+        let (notify_evicted, watch_use) = pool.put(&meta, "old");
+
+        let evicted = pool
+            .idle_poll_with(&meta, notify_evicted.clone(), watch_use, async {
+                // The watcher already polled notifications. The LRU then picks
+                // this connection for eviction, and a checkout takes it before
+                // the eviction unlinks it.
+                notify_evicted.notify_one();
+                assert_eq!(pool.get(&meta.key), Some("old"));
+                IdlePollOutcome::<()>::Unavailable
+            })
+            .await;
+        assert!(!evicted, "a reused connection was reported as evicted");
     }
 
     #[tokio::test]
