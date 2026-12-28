@@ -31,25 +31,30 @@ use crate::server::configuration::ServerConf;
 use crate::upstreams::peer::{Peer, ALPN};
 
 use crate::offload::OffloadRuntime;
-use admission::Admission;
+use admission::{Admission, Took};
 pub use admission::{
     AdmissionCallback, AdmissionEvent, ConnectAdmission, DialOutcome, ServedFrom, SharedAdmission,
     TripCause, CONNECT_ADMISSION_OVERFLOW,
 };
 pub use l4::Connect as L4Connect;
 use l4::{connect as l4_connect, BindTo};
-use log::{debug, error, warn};
+use log::{debug, warn};
 use parking_lot::RwLock;
 use pingora_error::{Error, ErrorType::*, OrErr, Result};
-use pingora_pool::{ConnectionMeta, ConnectionPool};
+use pingora_pool::{ConnectionMeta, ConnectionPool, IdlePollOutcome};
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{ready, Poll};
 use std::time::{Duration, Instant};
 use tls::TlsConnector;
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::runtime::Handle;
-use tokio::sync::{oneshot, Mutex, Notify, OwnedMappedMutexGuard, OwnedMutexGuard};
+use tokio::sync::{oneshot, Mutex, Notify, TryLockError};
+use tokio::time::Instant as TokioInstant;
 
 #[derive(Clone, Debug)]
 pub(crate) struct IdleConnection {
@@ -207,8 +212,68 @@ mod response_parser_config_tests {
     }
 }
 
-/// A pooled connection. The stream is taken out of the `Option` when the connection is reused.
-pub(crate) type PooledStream = Arc<Mutex<Option<Stream>>>;
+type PooledStream = Arc<IdleStream>;
+
+struct IdleStream {
+    /// Held for one nonblocking read poll, or to move the stream out. The idle watch releases
+    /// it before it yields, so a checkout waits for at most the read poll it overlaps.
+    stream: Mutex<Option<Stream>>,
+    /// When the connection stops being reusable. It stays the same when the connection is passed
+    /// on or returned to the pool.
+    deadline: Option<TokioInstant>,
+}
+
+/// The idle deadline of a pooled stream has passed.
+struct Expired;
+
+/// When a connection released now with `idle_timeout` stops being reusable. `None` if never.
+fn idle_deadline(idle_timeout: Option<Duration>) -> Option<TokioInstant> {
+    idle_timeout.and_then(|timeout| TokioInstant::now().checked_add(timeout))
+}
+
+/// Whether an idle `deadline` has passed.
+fn idle_expired(deadline: Option<TokioInstant>) -> bool {
+    deadline.is_some_and(|deadline| deadline <= TokioInstant::now())
+}
+
+impl IdleStream {
+    /// The idle timeout that is left, if the stream has one.
+    fn remaining(&self) -> Result<Option<Duration>, Expired> {
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        deadline
+            .checked_duration_since(TokioInstant::now())
+            .filter(|left| !left.is_zero())
+            .map(Some)
+            .ok_or(Expired)
+    }
+
+    /// Takes the stream without waiting. `Ok(None)` if it was already taken or its deadline has
+    /// passed, which closes it. `Err` while a read poll of the idle watch holds the stream.
+    fn try_take_unexpired(&self) -> Result<Option<Stream>, TryLockError> {
+        let stream = self.stream.try_lock()?.take();
+        Ok(self.unexpired(stream))
+    }
+
+    /// Like [`Self::try_take_unexpired`], but waits for a read poll that holds the stream.
+    async fn take_unexpired(&self) -> Option<Stream> {
+        let stream = self.stream.lock().await.take();
+        self.unexpired(stream)
+    }
+
+    /// A stream taken out of the slot, unless its deadline has passed: then it is dropped, which
+    /// closes it.
+    fn unexpired(&self, stream: Option<Stream>) -> Option<Stream> {
+        stream.filter(|_| !idle_expired(self.deadline))
+    }
+
+    /// Takes the stream for the idle watch, whose lock is only contended once a checkout has
+    /// removed the connection from the pool.
+    fn take_for_watch(&self) -> Option<Stream> {
+        self.stream.try_lock().ok()?.take()
+    }
+}
 
 /// [TransportConnector] provides APIs to connect to servers via TCP or TLS with connection reuse
 pub struct TransportConnector {
@@ -315,11 +380,18 @@ impl TransportConnector {
     }
 
     /// Try to find a reusable connection to the given server [Peer]
+    ///
+    /// This only waits when it overlaps a read poll of the connection's idle watch, and then
+    /// for that poll alone. Dropping it meanwhile passes the connection on, to a request waiting
+    /// under [connection admission](admission) or back to the idle pool.
     pub async fn reused_stream<P: Peer + Send + Sync>(&self, peer: &P) -> Option<Stream> {
         match self.connection_pool.get(&peer.reuse_hash()) {
             Some(s) => {
                 debug!("find reusable stream, trying to acquire it");
-                take_pooled(s, peer, &self.unexpected_data_conn_count).await
+                match self.admission.take_for(s, peer, None).await {
+                    Took::Stream(stream) => Some(stream),
+                    Took::Unusable | Took::Late => None,
+                }
             }
             None => {
                 debug!("No reusable connection found for {peer}");
@@ -334,8 +406,9 @@ impl TransportConnector {
     /// that protocol over the [Stream] supports connection reuse and the [Stream] itself is ready
     /// to be reused.
     ///
-    /// A request waiting for a connection under the same `key` (see [connection
-    /// admission](admission)) gets the [Stream] directly; otherwise it goes to the idle pool.
+    /// A zero `idle_timeout` closes the stream on release. For other timeouts, a request waiting
+    /// for a connection under the same `key` (see [connection admission](admission)) gets the
+    /// [Stream] directly. If nobody waits, the stream goes into the idle pool.
     ///
     /// If a [Stream] is dropped instead of being returned via this function. it will be closed.
     pub fn release_stream(
@@ -344,12 +417,16 @@ impl TransportConnector {
         key: u64, // usually peer.reuse_hash()
         idle_timeout: Option<Duration>,
     ) {
+        if idle_timeout == Some(Duration::ZERO) {
+            return;
+        }
         if !test_reusable_stream(&mut stream, &self.unexpected_data_conn_count) {
             return;
         }
         // The caller's runtime watches the connection while it is idle.
         let runtime = pingora_runtime::current_handle();
-        self.admission.release(&runtime, key, stream, idle_timeout);
+        let deadline = idle_deadline(idle_timeout);
+        self.admission.release(&runtime, key, stream, deadline);
     }
 
     /// Get a stream to the given server [Peer]
@@ -554,45 +631,48 @@ async fn connect_tls<P: Peer + Send + Sync>(
 }
 
 /// Put a reusable `stream` into the idle `pool` and watch it on `runtime` until it is reused,
-/// evicted, closed or idle for `idle_timeout`.
+/// evicted, closed or its idle `deadline` passes.
 fn pool_stream(
     pool: &Arc<ConnectionPool<PooledStream>>,
     runtime: &Handle,
     stream: Stream,
     key: u64,
-    idle_timeout: Option<Duration>,
+    deadline: Option<TokioInstant>,
     keepalive_pool_callback: &Option<PoolCallback>,
 ) {
-    pool_put(pool, stream, key).spawn(runtime, idle_timeout, keepalive_pool_callback);
+    pool_put(pool, stream, key, deadline).spawn(runtime, keepalive_pool_callback);
 }
 
 /// A connection just put into the idle pool, to watch until it is reused, evicted, closed or idle
 /// for too long.
 struct IdleWatch {
     pool: Arc<ConnectionPool<PooledStream>>,
-    locked_stream: OwnedMappedMutexGuard<Option<Stream>, Stream>,
+    pooled: PooledStream,
     idle_meta: IdleConnection,
     notify_close: Arc<Notify>,
     watch_use: oneshot::Receiver<bool>,
 }
 
 /// Put a reusable `stream` into the idle `pool`. Spawn the returned watch right away.
-fn pool_put(pool: &Arc<ConnectionPool<PooledStream>>, stream: Stream, key: u64) -> IdleWatch {
+fn pool_put(
+    pool: &Arc<ConnectionPool<PooledStream>>,
+    stream: Stream,
+    key: u64,
+    deadline: Option<TokioInstant>,
+) -> IdleWatch {
     let id = stream.id();
     let meta = ConnectionMeta::new(key, id);
     debug!("Try to keepalive client session");
-    let pooled = Arc::new(Mutex::new(None));
-    let locked_stream = OwnedMutexGuard::map(
-        pooled
-            .clone()
-            .try_lock_owned()
-            .expect("newly created mutex must be unlocked"),
-        |slot| slot.insert(stream),
-    );
-    let (notify_close, watch_use) = pool.put(&meta, pooled);
+    let pooled = Arc::new(IdleStream {
+        stream: Mutex::new(Some(stream)),
+        deadline,
+    });
+    // Keep the watcher's reference so an eviction can unlink the entry while
+    // holding an admission shard lock without also dropping the last reference.
+    let (notify_close, watch_use) = pool.put(&meta, pooled.clone());
     IdleWatch {
         pool: pool.clone(),
-        locked_stream,
+        pooled,
         idle_meta: IdleConnection::new(meta),
         notify_close,
         watch_use,
@@ -601,65 +681,81 @@ fn pool_put(pool: &Arc<ConnectionPool<PooledStream>>, stream: Stream, key: u64) 
 
 impl IdleWatch {
     /// Watches the connection on `runtime`.
-    fn spawn(
-        self,
-        runtime: &Handle,
-        idle_timeout: Option<Duration>,
-        keepalive_pool_callback: &Option<PoolCallback>,
-    ) {
+    fn spawn(self, runtime: &Handle, keepalive_pool_callback: &Option<PoolCallback>) {
         let keepalive_pool_callback = keepalive_pool_callback.clone();
-        runtime.spawn(async move {
-            let IdleWatch {
-                pool,
-                locked_stream,
-                idle_meta,
+        runtime.spawn(async move { self.run(&keepalive_pool_callback).await });
+    }
+
+    async fn run(self, keepalive_pool_callback: &Option<PoolCallback>) {
+        let IdleWatch {
+            pool,
+            pooled,
+            idle_meta,
+            notify_close,
+            watch_use,
+        } = self;
+        if pool
+            .idle_poll_with(
+                &idle_meta.connection,
                 notify_close,
                 watch_use,
-            } = self;
-            if pool
-                .idle_poll(
-                    locked_stream,
-                    &idle_meta.connection,
-                    idle_timeout,
-                    notify_close,
-                    watch_use,
-                )
-                .await
-            {
-                if let Some(callback) = keepalive_pool_callback {
-                    callback(idle_meta.elapsed());
-                }
+                observe_idle(&pooled),
+            )
+            .await
+        {
+            if let Some(callback) = keepalive_pool_callback {
+                callback(idle_meta.elapsed());
             }
-        });
+        }
     }
 }
 
-/// Take the stream out of a connection that [ConnectionPool::get] returned, if it is still
-/// usable for `peer`.
-async fn take_pooled<P: Peer + Send + Sync>(
-    pooled: PooledStream,
+/// Read from the idle stream without holding its lock between polls.
+async fn observe_idle(pooled: &IdleStream) -> IdlePollOutcome<Stream> {
+    let read = poll_fn(|cx| {
+        // This lock is only contended once checkout has removed the entry.
+        let Ok(mut slot) = pooled.stream.try_lock() else {
+            return Poll::Ready(IdlePollOutcome::Unavailable);
+        };
+        let Some(stream) = slot.as_mut() else {
+            return Poll::Ready(IdlePollOutcome::Unavailable);
+        };
+        let mut byte = [0];
+        let mut buf = ReadBuf::new(&mut byte);
+        let result = ready!(Pin::new(stream).poll_read(cx, &mut buf));
+        // Hold on to the stream until the pool removes its FD. Take it while
+        // locked so a concurrent checkout cannot reuse a stream we just read.
+        Poll::Ready(match slot.take() {
+            Some(stream) => IdlePollOutcome::Read(stream, result.map(|()| buf.filled().len())),
+            None => IdlePollOutcome::Unavailable,
+        })
+    });
+
+    match pooled.remaining() {
+        Ok(None) => return read.await,
+        Ok(Some(remaining)) => {
+            if let Ok(outcome) = pingora_timeout::timeout(remaining, read).await {
+                return outcome;
+            }
+        }
+        // Remove an expired stream without a read poll or a timer.
+        Err(Expired) => {}
+    }
+    match pooled.take_for_watch() {
+        Some(stream) => IdlePollOutcome::TimedOut(stream),
+        None => IdlePollOutcome::Unavailable,
+    }
+}
+
+/// A stream taken out of the idle pool, if it is still usable for `peer`.
+fn usable_for<P: Peer + Send + Sync>(
+    mut stream: Stream,
     peer: &P,
     unexpected_data_conn_count: &AtomicU64,
 ) -> Option<Stream> {
-    // Wait for the idle poll to release the stream, then move it out under the lock.
-    // The idle poll's guard keeps its own `Arc` for a moment after unlocking, so
-    // `Arc::try_unwrap` here could still see a second owner.
-    let stream = pooled.lock().await.take();
-    match stream {
-        Some(mut stream) => {
-            // test_reusable_stream: we assume server would never actively send data
-            // first on an idle stream.
-            (stream_matches_peer(&stream, peer)
-                && test_reusable_stream(&mut stream, unexpected_data_conn_count))
-            .then_some(stream)
-        }
-        None => {
-            // Unreachable: `pool.get()` hands each pooled entry to exactly one caller,
-            // and only this function takes the stream out of the slot.
-            error!("reusable stream was already taken");
-            None
-        }
-    }
+    (stream_matches_peer(&stream, peer)
+        && test_reusable_stream(&mut stream, unexpected_data_conn_count))
+    .then_some(stream)
 }
 
 /// Whether `stream` is connected to the address of `peer`.
@@ -912,76 +1008,316 @@ mod tests {
         server_handle.await.unwrap();
     }
 
-    /// Wakes the test when the idle watcher's unlock wakes the pickup, then blocks the
-    /// watcher's thread until the test has polled the pickup again.
-    struct StallingWaker {
-        woken: std::sync::mpsc::SyncSender<()>,
-        resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-    }
+    #[tokio::test]
+    async fn test_reuse_stream_without_repolling_idle_watch() {
+        use tokio::io::AsyncWriteExt;
 
-    impl std::task::Wake for StallingWaker {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            let _ = self.woken.send(());
-            let _ = self.resume.lock().unwrap().recv();
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_reuse_stream_while_idle_watcher_is_unlocking() {
-        use std::future::Future;
-        use std::task::{Context, Poll, Waker};
-
-        // An upstream that accepts connections and never writes to them, so a pooled
-        // connection always stays reusable.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
-        tokio::spawn(async move {
-            let mut accepted = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                accepted.push(stream);
-            }
-        });
-
         let connector = TransportConnector::new(None);
-        let mut stream = connector.new_stream(&peer).await.unwrap();
-        for _ in 0..100 {
-            connector.release_stream(stream, peer.reuse_hash(), None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let id = stream.id();
 
-            let (woken_tx, woken_rx) = std::sync::mpsc::sync_channel(1);
-            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-            let waker = Waker::from(Arc::new(StallingWaker {
-                woken: woken_tx,
-                resume: std::sync::Mutex::new(resume_rx),
-            }));
-            let mut cx = Context::from_waker(&waker);
-            // Unconstrained, so tokio's coop budget never calls the stalling waker on this thread.
-            let mut pickup =
-                std::pin::pin!(tokio::task::unconstrained(connector.reused_stream(&peer)));
+        let watch = pool_put(&connector.connection_pool, stream, peer.reuse_hash(), None);
+        let mut watch = std::pin::pin!(watch.run(&None));
+        // Poll once to arm the read. Keep the watcher parked during checkout and the write.
+        assert!(futures::poll!(watch.as_mut()).is_pending());
 
-            // The idle watcher almost always still holds the lock when the pickup first asks
-            // for it. When it let go first there is no unlock to poll inside, so try again.
-            if let Poll::Ready(reused) = pickup.as_mut().poll(&mut cx) {
-                stream = reused.expect("healthy pooled connection was dropped");
-                continue;
-            }
-            woken_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("idle watcher should unlock the stream");
-            // The watcher's thread is now stalled inside its unlock: the lock is free, but the
-            // watcher has not yet dropped its own handle to the stream.
-            let reused = pickup.as_mut().poll(&mut cx);
-            resume_tx.send(()).unwrap();
-            assert!(
-                matches!(reused, Poll::Ready(Some(_))),
-                "healthy pooled connection was dropped"
-            );
-            return;
+        let (mut stream, reused) = connector
+            .get_stream(&peer)
+            .now_or_never()
+            .expect("checkout waited for the idle watcher")
+            .unwrap();
+        assert!(reused);
+        assert_eq!(stream.id(), id);
+
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        stream.write_all(REQUEST).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut received = [0; REQUEST.len()];
+        upstream.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, REQUEST);
+        assert!(watch.now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_reuse_stream_without_yielding_on_exhausted_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let id = stream.id();
+        let _watch = pool_put(&connector.connection_pool, stream, peer.reuse_hash(), None);
+
+        // With the task's cooperative budget used up, awaiting a tokio lock yields even when
+        // the lock is free.
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::consume_budget().await;
         }
-        panic!("the idle watcher never held the lock when the pickup asked for it");
+        let reused = connector
+            .reused_stream(&peer)
+            .now_or_never()
+            .expect("uncontended checkout yielded");
+        assert_eq!(reused.unwrap().id(), id);
+    }
+
+    #[tokio::test]
+    async fn test_reuse_stream_while_idle_read_holds_lock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let id = stream.id();
+        let watch = pool_put(&connector.connection_pool, stream, peer.reuse_hash(), None);
+
+        let read_poll = watch.pooled.stream.try_lock().unwrap();
+        let mut checkout = std::pin::pin!(connector.reused_stream(&peer));
+        // The checkout waits as a task, which leaves its thread free for other work.
+        assert!(futures::poll!(checkout.as_mut()).is_pending());
+        drop(read_poll);
+        let reused = checkout.await;
+        assert_eq!(reused.expect("checkout lost the healthy socket").id(), id);
+        assert_eq!(
+            Arc::strong_count(&watch.pooled),
+            1,
+            "checkout passed on a connection it had taken"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_checkout_misses_stream_removed_by_idle_read() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let watch = pool_put(&connector.connection_pool, stream, peer.reuse_hash(), None);
+
+        let mut read_poll = watch.pooled.stream.try_lock().unwrap();
+        let mut checkout = std::pin::pin!(connector.reused_stream(&peer));
+        assert!(futures::poll!(checkout.as_mut()).is_pending());
+        // The read poll finds the connection closed and removes it.
+        let closed = read_poll.take();
+        drop(read_poll);
+        assert!(checkout.await.is_none());
+        drop(closed);
+    }
+
+    #[tokio::test]
+    async fn test_checkout_dropped_during_idle_read_returns_stream_to_pool() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let id = stream.id();
+        let watch = pool_put(&connector.connection_pool, stream, peer.reuse_hash(), None);
+
+        let read_poll = watch.pooled.stream.try_lock().unwrap();
+        {
+            let mut checkout = std::pin::pin!(connector.reused_stream(&peer));
+            assert!(futures::poll!(checkout.as_mut()).is_pending());
+        }
+        drop(read_poll);
+        let reused = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(stream) = connector.reused_stream(&peer).await {
+                    break stream;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the dropped checkout lost the healthy socket");
+        assert_eq!(reused.id(), id);
+    }
+
+    #[tokio::test]
+    async fn test_zero_idle_release_preserves_reuse_of_live_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let connector = TransportConnector::new(None);
+        let key = peer.reuse_hash();
+        let zero_idle = connector.new_stream(&peer).await.unwrap();
+        let live = connector.new_stream(&peer).await.unwrap();
+        let live_id = live.id();
+
+        connector.release_stream(zero_idle, key, Some(Duration::ZERO));
+        connector.release_stream(live, key, Some(Duration::from_secs(60)));
+        let (stream, reused) = connector.get_stream(&peer).await.unwrap();
+        assert!(reused, "checkout dialed past a live pooled socket");
+        assert_eq!(stream.id(), live_id);
+    }
+
+    #[tokio::test]
+    async fn test_zero_idle_release_does_not_probe_or_require_runtime() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut server, client) = tokio::io::duplex(64);
+        server.write_all(b"unexpected").await.unwrap();
+        tokio::task::yield_now().await;
+
+        let connector = Arc::new(TransportConnector::new(None));
+        let stream: Stream = Box::new(client);
+        let connector_for_thread = connector.clone();
+        std::thread::spawn(move || {
+            connector_for_thread.release_stream(stream, 42, Some(Duration::ZERO));
+        })
+        .join()
+        .expect("zero-idle release_stream should not panic outside a tokio runtime");
+        assert_eq!(
+            connector.unexpected_data_connection_count(),
+            0,
+            "zero-idle release_stream should not probe or count unexpected data"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_idle_watch_removes_expired_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let key = peer.reuse_hash();
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let (_upstream, _) = listener.accept().await.unwrap();
+        let watch = pool_put(
+            &connector.connection_pool,
+            stream,
+            key,
+            idle_deadline(Some(Duration::ZERO)),
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), watch.run(&None))
+            .await
+            .unwrap();
+        assert!(connector.connection_pool.get(&key).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_idle_watch_removes_already_expired_stream_without_waiting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let key = peer.reuse_hash();
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let (_upstream, _) = listener.accept().await.unwrap();
+        let idle_timeout = Duration::from_secs(1);
+        let watch = pool_put(
+            &connector.connection_pool,
+            stream,
+            key,
+            idle_deadline(Some(idle_timeout)),
+        );
+
+        tokio::time::advance(idle_timeout).await;
+        assert!(
+            watch.run(&None).now_or_never().is_some(),
+            "idle watch waited on a timer for an already-expired stream"
+        );
+        assert!(connector.connection_pool.get(&key).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_idle_watch_removes_stream_when_idle_timer_fires() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let key = peer.reuse_hash();
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let watch = pool_put(
+            &connector.connection_pool,
+            stream,
+            key,
+            idle_deadline(Some(Duration::from_millis(200))),
+        );
+        let mut watch = std::pin::pin!(watch.run(&None));
+        // The deadline is still ahead, so the watch arms its timer instead of expiring at once.
+        assert!(futures::poll!(watch.as_mut()).is_pending());
+
+        tokio::time::timeout(Duration::from_secs(5), watch)
+            .await
+            .unwrap();
+        assert!(connector.connection_pool.get(&key).is_none());
+        let read = tokio::time::timeout(Duration::from_secs(5), upstream.read_u8())
+            .await
+            .expect("the idle timer left the socket open");
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn test_idle_watch_retains_socket_on_pool_eviction() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let key = peer.reuse_hash();
+        let pool = Arc::new(ConnectionPool::new(1));
+        let connector = TransportConnector::new(None);
+        let first = connector.new_stream(&peer).await.unwrap();
+        let first_watch = pool_put(&pool, first, key, None);
+        let evicted = Arc::downgrade(&first_watch.pooled);
+
+        let second = connector.new_stream(&peer).await.unwrap();
+        let second_id = second.id();
+        let second_watch = pool_put(&pool, second, key, None);
+        let pooled = evicted
+            .upgrade()
+            .expect("eviction dropped the socket on insert");
+        assert!(pooled.stream.try_lock().unwrap().is_some());
+        drop(pooled);
+
+        first_watch.run(&None).await;
+        assert!(evicted.upgrade().is_none());
+        let stream = pool
+            .get(&key)
+            .unwrap()
+            .try_take_unexpired()
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream.id(), second_id);
+        second_watch.run(&None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_idle_checkout_rejects_expired_stream_with_parked_watch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let (_upstream, _) = listener.accept().await.unwrap();
+
+        let idle_timeout = Duration::from_secs(1);
+        let watch = pool_put(
+            &connector.connection_pool,
+            stream,
+            peer.reuse_hash(),
+            idle_deadline(Some(idle_timeout)),
+        );
+        tokio::time::advance(idle_timeout).await;
+        let reused = connector.reused_stream(&peer).now_or_never();
+        assert!(matches!(reused, Some(None)));
+        assert!(watch.run(&None).now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_idle_watch_removes_stream_with_unexpected_data() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let key = peer.reuse_hash();
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let watch = pool_put(&connector.connection_pool, stream, key, None);
+        let mut watch = std::pin::pin!(watch.run(&None));
+        assert!(futures::poll!(watch.as_mut()).is_pending());
+
+        upstream.write_all(b"x").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), watch)
+            .await
+            .unwrap();
+        assert!(connector.connection_pool.get(&key).is_none());
     }
 
     // 192.0.2.1 is TEST-NET-1 (RFC 5737) — SYN packets are silently
