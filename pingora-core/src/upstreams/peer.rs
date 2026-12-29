@@ -379,6 +379,7 @@ impl Peer for BasicPeer {
     fn reuse_hash(&self) -> u64 {
         let mut hasher = AHasher::default();
         self._address.hash(&mut hasher);
+        self.sni.hash(&mut hasher);
         // fixed on the TLS stream when the connection is made
         self.options.tls_write_coalescing.hash(&mut hasher);
         hasher.finish()
@@ -1090,5 +1091,21 @@ mod tests {
         let mut coalescing = peer.clone();
         coalescing.options.tls_write_coalescing = true;
         assert_ne!(peer.reuse_hash(), coalescing.reuse_hash());
+    }
+
+    #[test]
+    fn sni_is_part_of_the_reuse_hash() {
+        let mut basic_a = BasicPeer::new("127.0.0.1:443");
+        basic_a.sni = "a.test".into();
+        let mut basic_b = basic_a.clone();
+        basic_b.sni = "b.test".into();
+        let basic_a_again = basic_a.clone();
+
+        assert_ne!(basic_a.reuse_hash(), basic_b.reuse_hash());
+        assert_eq!(basic_a.reuse_hash(), basic_a_again.reuse_hash());
+
+        let http_a = HttpPeer::new("127.0.0.1:443", true, "a.test".into()).unwrap();
+        let http_b = HttpPeer::new("127.0.0.1:443", true, "b.test".into()).unwrap();
+        assert_ne!(http_a.reuse_hash(), http_b.reuse_hash());
     }
 }
