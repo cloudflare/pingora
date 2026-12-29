@@ -1142,8 +1142,63 @@ impl BodyMode {
     }
 }
 
+/// Stack-allocated buffer holding an HTTP/1.1 chunk-size line (`"{:X}\r\n"`).
+///
+/// The formatted bytes are stored right-aligned at the end of `buf`, so
+/// `&buf[pos..]` is always the unread slice (at most `usize::BITS / 4`
+/// uppercase hex digits plus `\r\n`, i.e. 18 bytes on 64-bit targets).
+struct ChunkSizeBuf {
+    buf: [u8; Self::CAP],
+    pos: u8,
+}
+
+impl ChunkSizeBuf {
+    // Uppercase hex digits for `usize::MAX` plus trailing "\r\n".
+    const CAP: usize = (usize::BITS as usize / 4) + 2;
+
+    fn new(mut size: usize) -> Self {
+        const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+        const { assert!(Self::CAP <= u8::MAX as usize) };
+        let digits = ((usize::BITS - (size | 1).leading_zeros() + 3) >> 2) as usize;
+        let pos = Self::CAP - 2 - digits;
+        let mut buf = [0u8; Self::CAP];
+        buf[Self::CAP - 2] = CR;
+        buf[Self::CAP - 1] = LF;
+        for slot in buf[pos..Self::CAP - 2].iter_mut().rev() {
+            *slot = HEX_UPPER[size & 0xF];
+            size >>= 4;
+        }
+        Self {
+            buf,
+            pos: pos as u8,
+        }
+    }
+}
+
+impl Buf for ChunkSizeBuf {
+    #[inline]
+    fn remaining(&self) -> usize {
+        Self::CAP - self.pos as usize
+    }
+
+    #[inline]
+    fn chunk(&self) -> &[u8] {
+        self.buf.get(self.pos as usize..).unwrap_or(&[])
+    }
+
+    #[inline]
+    fn advance(&mut self, cnt: usize) {
+        assert!(
+            cnt <= self.remaining(),
+            "cannot advance past remaining bytes: {cnt} > {}",
+            self.remaining()
+        );
+        self.pos += cnt as u8;
+    }
+}
+
 /// Type alias for the chunked encoding buffer chain
-type ChunkedBuf = bytes::buf::Chain<bytes::buf::Chain<Bytes, Bytes>, &'static [u8]>;
+type ChunkedBuf = bytes::buf::Chain<bytes::buf::Chain<ChunkSizeBuf, Bytes>, &'static [u8]>;
 
 enum WriteBuf<C = ChunkedBuf> {
     /// Simple bytes buffer
@@ -1419,8 +1474,7 @@ impl BodyWriter {
                     return Ok(Some(0));
                 }
 
-                let chuck_size_buf = format!("{:X}\r\n", chunk_size);
-                let mut output_buf = Bytes::from(chuck_size_buf).chain(buf).chain(&b"\r\n"[..]);
+                let mut output_buf = ChunkSizeBuf::new(chunk_size).chain(buf).chain(&b"\r\n"[..]);
                 stream
                     .write_all_buf(&mut output_buf)
                     .await
@@ -1920,8 +1974,7 @@ impl BodyWriter {
                 }
 
                 // Format the chunk: size\r\ndata\r\n
-                let chunk_size_header = format!("{:X}\r\n", application_bytes_size);
-                let output_buf = Bytes::from(chunk_size_header)
+                let output_buf = ChunkSizeBuf::new(application_bytes_size)
                     .chain(bytes)
                     .chain(&b"\r\n"[..]);
 
@@ -4834,5 +4887,157 @@ mod test_poll_body_writer {
         assert!(matches!(res, Ok(Some(5))));
         assert_eq!(mock.written, data);
         assert!(mock.next.is_empty());
+    }
+
+    #[test]
+    fn chunk_size_buf_matches_format_hex_across_boundaries() {
+        let cases: &[usize] = &[
+            0,
+            1,
+            2,
+            9,
+            10,
+            15,
+            16,
+            17,
+            0xFE,
+            0xFF,
+            0x100,
+            0x101,
+            0xFFF,
+            0x1000,
+            0xFFFF,
+            0x10000,
+            0x0123_4567,
+            0x89AB_CDEF,
+            usize::MAX >> 4,
+            usize::MAX - 1,
+            usize::MAX,
+            #[cfg(target_pointer_width = "64")]
+            0x0123_4567_89AB_CDEF,
+            #[cfg(target_pointer_width = "64")]
+            0xFEDC_BA98_7654_3210,
+        ];
+
+        for &size in cases {
+            let expected = format!("{size:X}\r\n");
+            let buf = ChunkSizeBuf::new(size);
+            assert_eq!(buf.remaining(), expected.len(), "size={size:#x}");
+            assert_eq!(buf.chunk(), expected.as_bytes(), "size={size:#x}");
+        }
+    }
+
+    #[test]
+    fn chunk_size_buf_advance_and_chunks_vectored() {
+        let mut buf = ChunkSizeBuf::new(0x1A2B);
+        assert_eq!(buf.remaining(), 6);
+        assert_eq!(buf.chunk(), b"1A2B\r\n");
+
+        // Empty destination reports 0 slices.
+        assert_eq!(buf.chunks_vectored(&mut []), 0);
+
+        // Single slot exposes the full unread slice.
+        {
+            let mut slices = [io::IoSlice::new(&[])];
+            assert_eq!(buf.chunks_vectored(&mut slices), 1);
+            assert_eq!(&*slices[0], b"1A2B\r\n");
+        }
+
+        // Zero advance is a no-op.
+        buf.advance(0);
+        assert_eq!(buf.remaining(), 6);
+        assert_eq!(buf.chunk(), b"1A2B\r\n");
+
+        // Advance byte by byte through the digits and trailing CRLF.
+        let expected = b"1A2B\r\n";
+        for i in 1..=expected.len() {
+            buf.advance(1);
+            assert_eq!(buf.remaining(), expected.len() - i);
+            assert_eq!(buf.chunk(), &expected[i..]);
+            let mut slices = [io::IoSlice::new(&[])];
+            let n = buf.chunks_vectored(&mut slices);
+            if i < expected.len() {
+                assert_eq!(n, 1);
+                assert_eq!(&*slices[0], &expected[i..]);
+            } else {
+                assert_eq!(n, 0);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot advance past remaining bytes")]
+    fn chunk_size_buf_advance_past_remaining_panics() {
+        let mut buf = ChunkSizeBuf::new(0x10);
+        assert_eq!(buf.remaining(), 4);
+        buf.advance(5);
+    }
+
+    #[test]
+    fn write_body_chunked_handles_multi_digit_sizes_and_short_writes() {
+        let payload = [b'x'; 256];
+        let mut expected = b"100\r\n".to_vec();
+        expected.extend_from_slice(&payload);
+        expected.extend_from_slice(b"\r\n");
+
+        for vectored in [true, false] {
+            // Split across chunk-size header ("10" + "0\r" + "\n"), payload, and trailing CRLF.
+            let scripted = if vectored {
+                vec![
+                    Poll::Ready(Ok(2)),
+                    Poll::Pending,
+                    Poll::Ready(Ok(2)),
+                    Poll::Ready(Ok(100)),
+                    Poll::Ready(Ok(expected.len() - 104)),
+                ]
+            } else {
+                vec![
+                    Poll::Ready(Ok(2)),
+                    Poll::Pending,
+                    Poll::Ready(Ok(2)),
+                    Poll::Ready(Ok(1)),
+                    Poll::Ready(Ok(128)),
+                    Poll::Ready(Ok(128)),
+                    Poll::Ready(Ok(1)),
+                    Poll::Ready(Ok(1)),
+                ]
+            };
+            let mut mock = MockWriter::new(vectored, scripted);
+            let mut bw = BodyWriter::new();
+            bw.init_chunked();
+            let res = {
+                let mut fut = pin!(bw.write_body(&mut mock, &payload));
+                drive(|cx| fut.as_mut().poll(cx))
+            };
+            assert!(matches!(res, Ok(Some(256))));
+            assert_eq!(mock.written, expected);
+            assert!(mock.next.is_empty());
+            assert_eq!(bw.body_mode, BodyMode::ChunkedEncoding(256));
+        }
+    }
+
+    #[test]
+    fn chunked_write_task_multi_digit_size_and_bytewise_short_writes() {
+        let payload = Bytes::from_static(&[b'z'; 0x1A]);
+        let mut expected = b"1A\r\n".to_vec();
+        expected.extend_from_slice(&payload);
+        expected.extend_from_slice(b"\r\n");
+
+        for vectored in [true, false] {
+            let mut scripted = Vec::with_capacity(expected.len() * 2);
+            for _ in 0..expected.len() {
+                scripted.push(Poll::Pending);
+                scripted.push(Poll::Ready(Ok(1)));
+            }
+            let mut mock = MockWriter::new(vectored, scripted);
+            let mut bw = BodyWriter::new();
+            bw.init_chunked();
+            bw.send_body_task(payload.clone(), None);
+            let res = drive(|cx| bw.poll_write_current_body_task(cx, Pin::new(&mut mock)));
+            assert!(matches!(res, Ok(Some(0x1A))));
+            assert_eq!(mock.written, expected);
+            assert!(mock.next.is_empty());
+            assert_eq!(bw.body_mode, BodyMode::ChunkedEncoding(0x1A));
+        }
     }
 }
