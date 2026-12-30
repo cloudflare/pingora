@@ -399,9 +399,9 @@ where
     /// [`Self::early_request_body_filter()`] calls. When it expires, buffering fails with HTTP 408.
     ///
     /// Returning `None` leaves total buffering time unbounded. No upstream exists yet, so no
-    /// upstream timeout backstops this phase: H2 body reads have no per-read timeout, and the H1
-    /// downstream read timeout resets on every read. Applications enabling buffering should
-    /// return a finite deadline.
+    /// upstream timeout backstops this phase: the downstream read timeout is unset by default for
+    /// H2 and resets on every read. Applications enabling buffering should return a finite
+    /// deadline.
     ///
     /// This is only consulted when [`Self::early_request_body_buffer_limit()`] returns `Some`.
     ///

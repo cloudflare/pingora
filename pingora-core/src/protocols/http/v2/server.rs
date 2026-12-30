@@ -285,6 +285,10 @@ pub struct HttpSession {
     retry_buffer: Option<FixedBuffer>,
     // digest to record underlying connection info
     digest: Arc<Digest>,
+    /// The read timeout which will be applied to each read of the request body.
+    /// The timeout is reset on every read. This is not a timeout on the overall duration of the
+    /// request body.
+    read_timeout: Option<Duration>,
     /// The write timeout which will be applied to writing response body.
     /// The timeout is reset on every write. This is not a timeout on the overall duration of the
     /// response.
@@ -506,6 +510,7 @@ impl HttpSession {
             body_sent: 0,
             retry_buffer: None,
             digest,
+            read_timeout: None,
             write_timeout: None,
             total_drain_timeout: None,
         })))
@@ -528,8 +533,22 @@ impl HttpSession {
     }
 
     /// Read request body bytes. `None` when there is no more body to read.
+    ///
+    /// Fails with [`ErrorType::ReadTimedout`] if a read timeout is set and it expires first.
     pub async fn read_body_bytes(&mut self) -> Result<Option<Bytes>> {
-        // TODO: timeout
+        match self.read_timeout {
+            Some(t) => match timeout(t, self.do_read_body_bytes()).await {
+                Ok(res) => res,
+                Err(_) => Error::e_explain(
+                    ErrorType::ReadTimedout,
+                    format!("reading body, timeout: {t:?}"),
+                ),
+            },
+            None => self.do_read_body_bytes().await,
+        }
+    }
+
+    async fn do_read_body_bytes(&mut self) -> Result<Option<Bytes>> {
         let data = self.request_body_reader.data().await.transpose().or_err(
             ErrorType::ReadError,
             "while reading downstream request body",
@@ -594,6 +613,17 @@ impl HttpSession {
             },
             None => self.do_drain_request_body().await,
         }
+    }
+
+    /// Sets the downstream read timeout. This will trigger if no request body data arrives within
+    /// `timeout`. The timeout is reset on every read and is unset by default.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+    }
+
+    /// Get the read timeout.
+    pub fn get_read_timeout(&self) -> Option<Duration> {
+        self.read_timeout
     }
 
     /// Sets the downstream write timeout. This will trigger if we're unable
@@ -1617,6 +1647,112 @@ mod test {
             .await
             .expect("zero timeout did not expire after the session finished")
             .expect("timeout task panicked");
+    }
+
+    fn post_request() -> Request<()> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("https://www.example.com/")
+            .body(())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_read_timeout_on_stalled_request_body() {
+        let (client, server) = duplex(65536);
+        let (timed_out, resume) = oneshot::channel::<()>();
+
+        let client = tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            let mut h2 = h2.ready().await.unwrap();
+            let (response, mut body) = h2.send_request(post_request(), false).unwrap();
+            body.send_data(Bytes::from_static(b"first"), false).unwrap();
+            // Stay silent, with the stream open, until the server gave up on one read.
+            resume.await.unwrap();
+            body.send_data(Bytes::from_static(b"second"), true).unwrap();
+            let _ = response.await;
+        });
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+        let Some(H2Accept::Session(mut session)) =
+            HttpSession::from_h2_conn(&mut connection, digest.clone())
+                .await
+                .unwrap()
+        else {
+            panic!("no session accepted");
+        };
+        // Drives the connection.
+        let connection = tokio::spawn(async move {
+            let _ = HttpSession::from_h2_conn(&mut connection, digest).await;
+        });
+
+        assert_eq!(session.get_read_timeout(), None);
+        session.set_read_timeout(Some(Duration::from_millis(100)));
+        assert_eq!(session.get_read_timeout(), Some(Duration::from_millis(100)));
+
+        timeout(Duration::from_secs(5), async {
+            let first = session.read_body_bytes().await.unwrap();
+            assert_eq!(first, Some(Bytes::from_static(b"first")));
+
+            let err = session.read_body_or_idle(false).await.unwrap_err();
+            assert_eq!(err.etype(), &ErrorType::ReadTimedout);
+
+            // The timeout bounds a single read. It does not lose data that arrives later.
+            timed_out.send(()).unwrap();
+            session.set_read_timeout(Some(Duration::from_secs(5)));
+            let second = session.read_body_bytes().await.unwrap();
+            assert_eq!(second, Some(Bytes::from_static(b"second")));
+            assert!(session.read_body_bytes().await.unwrap().is_none());
+        })
+        .await
+        .expect("request body read did not time out");
+
+        drop(session);
+        client.await.unwrap();
+        connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_read_timeout_lets_idle_timeout_close_stalled_connection() {
+        let (client, server) = duplex(65536);
+
+        // Announces a request body and never sends it, while the connection stays open.
+        let client = tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            let mut h2 = h2.ready().await.unwrap();
+            let _stream = h2.send_request(post_request(), false).unwrap();
+            let _ = connection.await;
+        });
+
+        let connection = handshake(Box::new(server), None).await.unwrap();
+        let (_shutdown, shutdown_watch) = tokio::sync::watch::channel(false);
+        let (error, read_error) = oneshot::channel();
+        let mut error = Some(error);
+        let accept = accept_downstream_sessions(
+            connection,
+            Arc::new(Digest::default()),
+            shutdown_watch,
+            Some(Duration::from_millis(100)),
+            |mut session, guard| {
+                let error = error.take().expect("only one stream is opened");
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    session.set_read_timeout(Some(Duration::from_millis(100)));
+                    let _ = error.send(session.read_body_or_idle(false).await.unwrap_err());
+                });
+            },
+        );
+        timeout(Duration::from_secs(5), accept)
+            .await
+            .expect("stalled request body kept the connection open");
+
+        assert_eq!(read_error.await.unwrap().etype(), &ErrorType::ReadTimedout);
+        client.await.unwrap();
     }
 
     #[tokio::test]
