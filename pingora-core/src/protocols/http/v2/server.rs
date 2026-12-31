@@ -56,6 +56,9 @@ pub use h2::server::Builder as H2Options;
 const DEFAULT_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 100;
 
+/// Default deadline for a single downstream HTTP/2 response body write.
+pub const DEFAULT_H2_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
 // Per-connection budget for requests rejected during acceptance. Valid streams do not reset it,
 // preventing unbounded rejection work, but interoperability errors can also consume the budget.
 // TODO: expose this through HTTP/2 server configuration if deployments need a
@@ -506,7 +509,7 @@ impl HttpSession {
             body_sent: 0,
             retry_buffer: None,
             digest,
-            write_timeout: None,
+            write_timeout: Some(DEFAULT_H2_WRITE_TIMEOUT),
             total_drain_timeout: None,
         })))
     }
@@ -691,7 +694,7 @@ impl HttpSession {
 
     /// Write response body to the client. See [Self::write_response_header] for how to use `end`.
     pub async fn write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
-        match self.write_timeout {
+        let res = match self.write_timeout {
             Some(t) => match timeout(t, self.do_write_body(data, end)).await {
                 Ok(res) => res,
                 Err(_) => Error::e_explain(
@@ -700,7 +703,17 @@ impl HttpSession {
                 ),
             },
             None => self.do_write_body(data, end).await,
+        };
+
+        if let Err(e) = res {
+            if e.etype() == &ErrorType::WriteTimedout {
+                self.shutdown_with_reason(h2::Reason::CANCEL);
+                self.send_response_body = None;
+                self.ended = true;
+            }
+            return Err(e);
         }
+        Ok(())
     }
 
     async fn do_write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
@@ -717,7 +730,7 @@ impl HttpSession {
             ));
         };
         let data_len = data.len();
-        super::write_body(writer, data, end, self.write_timeout)
+        super::write_body(writer, data, end, None)
             .await
             .map_err(|e| e.into_down())?;
         self.body_sent += data_len;

@@ -64,7 +64,7 @@ where
     async fn cleanup(&self) {}
 }
 #[non_exhaustive]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 /// HTTP Server options that control how the server handles some transport types.
 pub struct HttpServerOptions {
     /// Allow HTTP/2 for plaintext.
@@ -100,6 +100,27 @@ pub struct HttpServerOptions {
     ///
     /// Default: `None`
     pub h2_idle_timeout: Option<Duration>,
+
+    /// Maximum time to wait for a downstream HTTP/2 response body write to make progress.
+    ///
+    /// The deadline resets on every write. Set to `None` to disable the timeout.
+    ///
+    /// Default: `Some(Duration::from_secs(60))`
+    pub h2_write_timeout: Option<Duration>,
+}
+
+impl Default for HttpServerOptions {
+    fn default() -> Self {
+        Self {
+            h2c: false,
+            allow_connect_method_proxying: false,
+            force_custom: false,
+            keepalive_request_limit: None,
+            h1_header_count_limit: HeaderLimit::default(),
+            h2_idle_timeout: None,
+            h2_write_timeout: Some(server::DEFAULT_H2_WRITE_TIMEOUT),
+        }
+    }
 }
 
 /// Settings persisted across HTTP/1.x keepalive requests on the same downstream connection.
@@ -341,13 +362,24 @@ where
             // the same code path is exercised by tests in `protocols::http::v2`.
             let app = self.clone();
             let shutdown_for_session = shutdown.clone();
-            let h2_idle_timeout = self.server_options().and_then(|o| o.h2_idle_timeout);
+            let server_options = self.server_options();
+            let h2_idle_timeout = server_options.and_then(|o| o.h2_idle_timeout);
+            let h2_write_timeout =
+                server_options.map(|o| match (o.h2_write_timeout, h2_idle_timeout) {
+                    (Some(write_timeout), Some(idle_timeout)) => {
+                        Some(write_timeout.min(idle_timeout))
+                    }
+                    (write_timeout, _) => write_timeout,
+                });
             server::accept_downstream_sessions(
                 h2_conn,
                 digest,
                 shutdown.clone(),
                 h2_idle_timeout,
-                |h2_stream, guard| {
+                |mut h2_stream, guard| {
+                    if let Some(write_timeout) = h2_write_timeout {
+                        h2_stream.set_write_timeout(write_timeout);
+                    }
                     let app = app.clone();
                     let shutdown = shutdown_for_session.clone();
                     pingora_runtime::current_handle().spawn(async move {
@@ -415,6 +447,14 @@ mod tests {
         assert_eq!(
             HttpServerOptions::default().h1_header_count_limit,
             HeaderLimit::default()
+        );
+    }
+
+    #[test]
+    fn http_server_options_default_h2_write_timeout() {
+        assert_eq!(
+            HttpServerOptions::default().h2_write_timeout,
+            Some(server::DEFAULT_H2_WRITE_TIMEOUT)
         );
     }
 
