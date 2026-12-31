@@ -23,7 +23,7 @@ use crossbeam_queue::SegQueue;
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{
-    AtomicBool, AtomicU8,
+    AtomicBool, AtomicU64, AtomicU8,
     Ordering::{Acquire, Relaxed, SeqCst},
 };
 mod buckets;
@@ -122,6 +122,7 @@ pub struct KV<T> {
 
 // the data and its metadata
 pub struct Bucket<T> {
+    id: u64,
     uses: Uses,
     queue: Location,
     weight: Weight,
@@ -132,11 +133,12 @@ const SMALL_QUEUE_PERCENTAGE: f32 = 0.1;
 
 struct FiFoQueues<T> {
     total_weight_limit: usize,
+    next_id: AtomicU64,
 
-    small: SegQueue<Key>,
+    small: SegQueue<(Key, u64)>,
     small_weight: AtomicUsize,
 
-    main: SegQueue<Key>,
+    main: SegQueue<(Key, u64)>,
     main_weight: AtomicUsize,
 
     // this replaces the ghost queue of S3-FIFO with similar goal: track the evicted assets
@@ -162,74 +164,53 @@ impl<T: Clone + Send + Sync + 'static> FiFoQueues<T> {
         let new_freq = self.estimator.incr(key);
 
         assert!(weight > 0);
-        let new_bucket = {
-            let Some((uses, queue, weight)) = buckets.get_map(&key, |bucket| {
-                // the item exists, in case weight changes
-                let old_weight = bucket.weight;
-                let uses = bucket.uses.inc_uses();
-
-                fn update_atomic(weight: &AtomicUsize, old: u16, new: u16) {
-                    if old == new {
-                        return;
-                    }
-                    if old > new {
-                        weight.fetch_sub((old - new) as usize, SeqCst);
-                    } else {
-                        weight.fetch_add((new - old) as usize, SeqCst);
-                    }
-                }
-                let queue = bucket.queue.is_main();
-                if queue == MAIN {
-                    update_atomic(&self.main_weight, old_weight, weight);
-                } else {
-                    update_atomic(&self.small_weight, old_weight, weight);
-                }
-                (uses, queue, weight)
-            }) else {
-                let mut evicted = self.evict_to_limit(weight, buckets);
-                // TODO: figure out the right way to compare frequencies of different weights across
-                // many evicted assets. For now TinyLFU is only used when only evicting 1 item.
-                let (key, data, weight) = if !ignore_lfu && evicted.len() == 1 {
-                    // Apply the admission algorithm of TinyLFU: compare the incoming new item
-                    // and the evicted one. The more popular one is admitted to cache
-                    let evicted_first = &evicted[0];
-                    let evicted_freq = self.estimator.get(evicted_first.key);
-                    if evicted_freq > new_freq {
-                        // put it back
-                        let first = evicted.pop().expect("just check non-empty");
-                        // return the put value
-                        evicted.push(KV { key, data, weight });
-                        (first.key, first.data, first.weight)
-                    } else {
-                        (key, data, weight)
-                    }
-                } else {
-                    (key, data, weight)
-                };
-
-                let bucket = Bucket {
-                    queue: Location::new_small(),
-                    weight,
-                    uses: Default::default(), // 0
-                    data,
-                };
-                let old = buckets.insert(key, bucket);
-                if old.is_none() {
-                    // Always push key first before updating weight
-                    // If doing the other order, another concurrent thread might not
-                    // find things to evict
-                    self.small.push(key);
-                    self.small_weight.fetch_add(weight as usize, SeqCst);
-                } // else: two threads are racing adding the item
-                  // TODO: compare old.weight and update accordingly
-                return evicted;
-            };
-            Bucket {
-                queue: Location(queue.into()),
-                weight,
-                uses: Uses(uses.into()),
-                data,
+        match self.update_existing(key, data, weight, buckets) {
+            Ok(evicted) => evicted,
+            Err((data, weight)) => {
+                self.admit_absent(key, data, weight, new_freq, ignore_lfu, buckets)
             }
+        }
+    }
+
+    fn update_existing(
+        &self,
+        key: Key,
+        data: T,
+        weight: u16,
+        buckets: &Buckets<T>,
+    ) -> Result<Vec<KV<T>>, (T, u16)> {
+        let Some((id, uses, queue, weight)) = buckets.get_map(&key, |bucket| {
+            // the item exists, in case weight changes
+            let old_weight = bucket.weight;
+            let uses = bucket.uses.inc_uses();
+
+            fn update_atomic(weight: &AtomicUsize, old: u16, new: u16) {
+                if old == new {
+                    return;
+                }
+                if old > new {
+                    weight.fetch_sub((old - new) as usize, SeqCst);
+                } else {
+                    weight.fetch_add((new - old) as usize, SeqCst);
+                }
+            }
+            let queue = bucket.queue.is_main();
+            if queue == MAIN {
+                update_atomic(&self.main_weight, old_weight, weight);
+            } else {
+                update_atomic(&self.small_weight, old_weight, weight);
+            }
+            (bucket.id, uses, queue, weight)
+        }) else {
+            return Err((data, weight));
+        };
+
+        let new_bucket = Bucket {
+            id,
+            queue: Location(queue.into()),
+            weight,
+            uses: Uses(uses.into()),
+            data,
         };
 
         // replace the existing one
@@ -238,7 +219,76 @@ impl<T: Clone + Send + Sync + 'static> FiFoQueues<T> {
         // NOTE: there is a chance that the item itself is evicted if it happens to be the one selected
         // by the algorithm. We could avoid this by checking if the item is in the returned evicted items,
         // and then add it back. But to keep the code simple we just allow it to happen.
-        self.evict_to_limit(0, buckets)
+        Ok(self.evict_to_limit(0, buckets))
+    }
+
+    fn admit_absent(
+        &self,
+        key: Key,
+        data: T,
+        weight: u16,
+        new_freq: u8,
+        ignore_lfu: bool,
+        buckets: &Buckets<T>,
+    ) -> Vec<KV<T>> {
+        let mut evicted = self.evict_to_limit(weight, buckets);
+        // TODO: figure out the right way to compare frequencies of different weights across
+        // many evicted assets. For now TinyLFU is only used when only evicting 1 item.
+        let (key, mut data, mut weight) = if !ignore_lfu && evicted.len() == 1 {
+            // Apply the admission algorithm of TinyLFU: compare the incoming new item
+            // and the evicted one. The more popular one is admitted to cache
+            let evicted_first = &evicted[0];
+            let evicted_freq = self.estimator.get(evicted_first.key);
+            if evicted_freq > new_freq {
+                // put it back
+                let first = evicted.pop().expect("just check non-empty");
+                // return the put value
+                evicted.push(KV { key, data, weight });
+                (first.key, first.data, first.weight)
+            } else {
+                (key, data, weight)
+            }
+        } else {
+            (key, data, weight)
+        };
+
+        loop {
+            let id = self.next_id.fetch_add(1, Relaxed);
+            let bucket = Bucket {
+                id,
+                queue: Location::new_small(),
+                weight,
+                uses: Default::default(), // 0
+                data,
+            };
+            match buckets.try_insert(key, bucket) {
+                Ok(()) => {
+                    // Always push key first before updating weight
+                    // If doing the other order, another concurrent thread might not
+                    // find things to evict
+                    self.small.push((key, id));
+                    self.small_weight.fetch_add(weight as usize, SeqCst);
+                    return evicted;
+                }
+                Err(not_inserted) => {
+                    // Another thread admitted this key concurrently. Update the
+                    // existing bucket in place while preserving its generation
+                    // and queue, or retry admission if it was removed/evicted in
+                    // the meantime.
+                    match self.update_existing(key, not_inserted.data, not_inserted.weight, buckets)
+                    {
+                        Ok(more_evicted) => {
+                            evicted.extend(more_evicted);
+                            return evicted;
+                        }
+                        Err((retry_data, retry_weight)) => {
+                            data = retry_data;
+                            weight = retry_weight;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // the `extra_weight` is to essentially tell the cache to reserve that amount of weight for
@@ -284,20 +334,23 @@ impl<T: Clone + Send + Sync + 'static> FiFoQueues<T> {
 
     fn evict_one_from_small(&self, buckets: &Buckets<T>) -> Option<KV<T>> {
         loop {
-            let Some(to_evict) = self.small.pop() else {
+            let Some((to_evict, queued_id)) = self.small.pop() else {
                 // empty queue, this is caught between another pop() and fetch_sub()
                 return None;
             };
 
             let v = buckets
                 .get_map(&to_evict, |bucket| {
+                    if bucket.id != queued_id || bucket.queue.is_main() {
+                        return None;
+                    }
                     let weight = bucket.weight;
                     self.small_weight.fetch_sub(weight as usize, SeqCst);
 
                     if bucket.uses.uses() > 1 {
                         // move to main
                         bucket.queue.move_to_main();
-                        self.main.push(to_evict);
+                        self.main.push((to_evict, queued_id));
                         self.main_weight.fetch_add(weight as usize, SeqCst);
                         // continue until find one to evict
                         None
@@ -322,13 +375,16 @@ impl<T: Clone + Send + Sync + 'static> FiFoQueues<T> {
 
     fn evict_one_from_main(&self, buckets: &Buckets<T>) -> Option<KV<T>> {
         loop {
-            let to_evict = self.main.pop()?;
+            let (to_evict, queued_id) = self.main.pop()?;
 
             if let Some(v) = buckets
                 .get_map(&to_evict, |bucket| {
+                    if bucket.id != queued_id || !bucket.queue.is_main() {
+                        return None;
+                    }
                     if bucket.uses.decr_uses() > 0 {
                         // put it back
-                        self.main.push(to_evict);
+                        self.main.push((to_evict, queued_id));
                         // continue the loop
                         None
                     } else {
@@ -370,6 +426,7 @@ impl<K: Hash, T: Clone + Send + Sync + 'static> TinyUfo<K, T> {
             main: SegQueue::new(),
             main_weight: 0.into(),
             total_weight_limit,
+            next_id: 0.into(),
             estimator: TinyLfu::new(estimated_size),
             _t: PhantomData,
         };
@@ -392,6 +449,7 @@ impl<K: Hash, T: Clone + Send + Sync + 'static> TinyUfo<K, T> {
             main: SegQueue::new(),
             main_weight: 0.into(),
             total_weight_limit,
+            next_id: 0.into(),
             estimator: TinyLfu::new_compact(estimated_size),
             _t: PhantomData,
         };
@@ -786,5 +844,71 @@ mod tests {
         let total_weight =
             cache.queues.small_weight.load(SeqCst) + cache.queues.main_weight.load(SeqCst);
         assert!(total_weight <= 5); // Should not exceed limit
+    }
+
+    #[test]
+    fn test_remove_then_reput_does_not_underflow_or_corrupt_weights() {
+        // Removing a key leaves its entry queued in the SegQueue. Re-inserting
+        // and promoting that key before the stale queue entry is popped must
+        // not process the newly inserted bucket twice or underflow small_weight.
+        let mut cache = TinyUfo::new(7, 8);
+        cache.random_status = RandomState::with_seeds(2, 3, 4, 5);
+        cache.queues.estimator = TinyLfu::new_seeded(8);
+
+        cache.force_put(5u8, 0u8, 1);
+        cache.put(3, 0, 1);
+        cache.force_put(3, 0, 1);
+        assert_eq!(cache.remove(&5), Some(0));
+        cache.put(3, 0, 2);
+        cache.put(5, 0, 1);
+        cache.put(5, 0, 2);
+        assert_eq!(cache.get(&5), Some(0));
+        cache.put(0, 0, 2);
+        cache.put(1, 0, 2);
+
+        let small_w = cache.queues.small_weight.load(SeqCst);
+        let main_w = cache.queues.main_weight.load(SeqCst);
+        assert!(small_w + main_w <= 7);
+    }
+
+    #[test]
+    fn test_concurrent_absent_admission_preserves_generation_and_eviction() {
+        for cache in [TinyUfo::new(4, 8), TinyUfo::new_compact(4, 8)] {
+            cache.force_put(1u8, 10u8, 1);
+            let key = cache.random_status.hash_one(1u8);
+            let orig_id = cache
+                .buckets
+                .get_map(&key, |bucket| bucket.id)
+                .expect("key should exist after put");
+
+            // Simulate a second concurrent put that also observed key as absent
+            // before the first put inserted it.
+            cache
+                .queues
+                .admit_absent(key, 20u8, 2, 1, true, &cache.buckets);
+
+            assert_eq!(cache.get(&1u8), Some(20u8));
+            assert_eq!(
+                cache.buckets.get_map(&key, |bucket| (
+                    bucket.id,
+                    bucket.weight,
+                    bucket.queue.is_main()
+                )),
+                Some((orig_id, 2, SMALL))
+            );
+            assert_eq!(cache.queues.small_weight.load(SeqCst), 2);
+            assert_eq!(cache.queues.main_weight.load(SeqCst), 0);
+
+            // Evicting enough weight to require draining both queues must
+            // promote and ultimately evict key 1 rather than discarding its
+            // queued generation entry as stale and leaking its weight.
+            cache.force_put(2u8, 2u8, 4);
+            assert_eq!(cache.get(&1u8), None);
+            assert_eq!(cache.get(&2u8), Some(2u8));
+            assert_eq!(
+                cache.queues.small_weight.load(SeqCst) + cache.queues.main_weight.load(SeqCst),
+                4
+            );
+        }
     }
 }

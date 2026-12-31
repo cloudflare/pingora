@@ -53,6 +53,34 @@ impl<T: Send + 'static> Compact<T> {
         removed.map(|_| ())
     }
 
+    fn try_insert(&self, key: Key, value: Bucket<T>) -> Result<(), Bucket<T>>
+    where
+        T: Clone,
+    {
+        let shard = key as usize % self.0.len();
+        let expected_id = value.id;
+        let mut pending = Some(value);
+        let mut fallback = None;
+        let entry = self.0[shard].get_or_insert_with(key, || {
+            let bucket = pending.take().expect("value only moved once");
+            fallback = Some(Bucket {
+                id: bucket.id,
+                uses: crate::Uses(bucket.uses.uses().into()),
+                queue: crate::Location(bucket.queue.is_main().into()),
+                weight: bucket.weight,
+                data: bucket.data.clone(),
+            });
+            bucket
+        });
+        if entry.value().id == expected_id {
+            Ok(())
+        } else {
+            Err(pending
+                .or(fallback)
+                .expect("bucket available on insert conflict"))
+        }
+    }
+
     fn remove(&self, key: &Key) {
         let shard = *key as usize % self.0.len();
         (&self.0)[shard].remove(key);
@@ -81,6 +109,14 @@ impl<T: Send + Sync> Fast<T> {
         pinned.insert(key, value).map(|_| ())
     }
 
+    fn try_insert(&self, key: Key, value: Bucket<T>) -> Result<(), Bucket<T>> {
+        let pinned = self.0.pin();
+        match pinned.try_insert(key, value) {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err.not_inserted),
+        }
+    }
+
     fn remove(&self, key: &Key) {
         let pinned = self.0.pin();
         pinned.remove(key);
@@ -105,6 +141,16 @@ impl<T: Send + Sync + 'static> Buckets<T> {
         match self {
             Self::Compact(c) => c.insert(key, value),
             Self::Fast(f) => f.insert(key, value),
+        }
+    }
+
+    pub fn try_insert(&self, key: Key, value: Bucket<T>) -> Result<(), Bucket<T>>
+    where
+        T: Clone,
+    {
+        match self {
+            Self::Compact(c) => c.try_insert(key, value),
+            Self::Fast(f) => f.try_insert(key, value),
         }
     }
 
@@ -139,6 +185,7 @@ mod tests {
         assert!(fast.get_map(&1, |_| ()).is_none());
 
         let bucket = Bucket {
+            id: 0,
             queue: crate::Location::new_small(),
             weight: 1,
             uses: Default::default(),
@@ -148,6 +195,21 @@ mod tests {
 
         assert_eq!(fast.get_map(&1, |v| v.data), Some(1));
 
+        let dup = Bucket {
+            id: 1,
+            queue: crate::Location::new_small(),
+            weight: 1,
+            uses: Default::default(),
+            data: 2,
+        };
+        let rejected = fast.try_insert(1, dup).expect_err("existing key must fail");
+        assert_eq!(rejected.data, 2);
+        assert_eq!(fast.get_map(&1, |v| (v.id, v.data)), Some((0, 1)));
+
+        fast.remove(&1);
+        assert!(fast.get_map(&1, |_| ()).is_none());
+        assert!(fast.try_insert(1, rejected).is_ok());
+        assert_eq!(fast.get_map(&1, |v| (v.id, v.data)), Some((1, 2)));
         fast.remove(&1);
         assert!(fast.get_map(&1, |_| ()).is_none());
     }
@@ -159,6 +221,7 @@ mod tests {
         assert!(compact.get_map(&1, |_| ()).is_none());
 
         let bucket = Bucket {
+            id: 0,
             queue: crate::Location::new_small(),
             weight: 1,
             uses: Default::default(),
@@ -168,6 +231,23 @@ mod tests {
 
         assert_eq!(compact.get_map(&1, |v| v.data), Some(1));
 
+        let dup = Bucket {
+            id: 1,
+            queue: crate::Location::new_small(),
+            weight: 1,
+            uses: Default::default(),
+            data: 2,
+        };
+        let rejected = compact
+            .try_insert(1, dup)
+            .expect_err("existing key must fail");
+        assert_eq!(rejected.data, 2);
+        assert_eq!(compact.get_map(&1, |v| (v.id, v.data)), Some((0, 1)));
+
+        compact.remove(&1);
+        assert!(compact.get_map(&1, |_| ()).is_none());
+        assert!(compact.try_insert(1, rejected).is_ok());
+        assert_eq!(compact.get_map(&1, |v| (v.id, v.data)), Some((1, 2)));
         compact.remove(&1);
         assert!(compact.get_map(&1, |_| ()).is_none());
     }
