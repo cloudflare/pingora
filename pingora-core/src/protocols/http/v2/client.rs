@@ -135,7 +135,8 @@ impl Http2Session {
             return Ok(());
         }
         Self::sanitize_request_header(&mut req)?;
-        let parts = req.as_owned_parts();
+        let mut parts = req.as_owned_parts();
+        super::detach_header_values(&mut parts.headers);
         let request = http::Request::from_parts(parts, ());
         // There is no write timeout for h2 because the actual write happens async from this fn
         let (resp_fut, send_body) = self

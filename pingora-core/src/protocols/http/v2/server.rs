@@ -676,7 +676,9 @@ impl HttpSession {
         header.remove_header(&HeaderName::from_static("keep-alive"));
         header.remove_header(&HeaderName::from_static("proxy-connection"));
 
-        let resp = Response::from_parts(header.as_owned_parts(), ());
+        let mut parts = header.as_owned_parts();
+        super::detach_header_values(&mut parts.headers);
+        let resp = Response::from_parts(parts, ());
 
         let body_writer = self.send_response.send_response(resp, end).or_err(
             ErrorType::WriteError,
@@ -2137,6 +2139,62 @@ mod test {
             // ensure no panics
             assert!(handle.await.is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn test_response_header_does_not_retain_read_buffer() {
+        let (client, server) = duplex(65536);
+
+        let client = tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            let mut h2 = h2.ready().await.unwrap();
+            let request = Request::get("https://example.com/").body(()).unwrap();
+            let (response, _) = h2.send_request(request, true).unwrap();
+            let response = response.await.unwrap();
+            assert_eq!(response.headers()["x-request-id"], "0123456789");
+            // Returned so that the connection, and with it the HPACK table, stays open.
+            h2
+        });
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+        let Some(H2Accept::Session(mut session)) =
+            HttpSession::from_h2_conn(&mut connection, digest.clone())
+                .await
+                .unwrap()
+        else {
+            panic!("the request did not reach the application");
+        };
+
+        // HTTP/1 header values are slices of the buffer they were read into.
+        let read_buffer = Bytes::from(b"0123456789".repeat(400));
+        let mut response = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        response
+            .insert_header(
+                "x-request-id",
+                HeaderValue::from_maybe_shared(read_buffer.slice(..10)).unwrap(),
+            )
+            .unwrap();
+        session
+            .write_response_header(Box::new(response), true)
+            .unwrap();
+        drop(session);
+
+        // Drive the connection until the client has read the response.
+        let _h2 = tokio::select! {
+            h2 = client => h2.unwrap(),
+            _ = HttpSession::from_h2_conn(&mut connection, digest) => {
+                panic!("the connection should stay open")
+            }
+        };
+        assert!(
+            read_buffer.is_unique(),
+            "the open connection retains the read buffer of a finished response"
+        );
     }
 
     /// `downstream_gone` finds nothing on a live stream, and finds a client reset or a dropped
