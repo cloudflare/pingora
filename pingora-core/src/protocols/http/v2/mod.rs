@@ -21,9 +21,25 @@ use pingora_timeout::timeout;
 
 use bytes::Bytes;
 use h2::SendStream;
+use http::{HeaderMap, HeaderValue};
 
 pub mod client;
 pub mod server;
+
+/// Copy header values out of the buffer they were parsed from.
+///
+/// h2 keeps a clone of each value it adds to its HPACK dynamic table, and that table lives as long
+/// as the connection. A value read from HTTP/1 is a slice of the read buffer, so a single request
+/// ID in the table would keep the entire buffer allocated.
+fn detach_header_values(headers: &mut HeaderMap) {
+    for value in headers.values_mut() {
+        // `from_bytes()` copies. It fails only for bytes that are not allowed in a field value.
+        if let Ok(mut detached) = HeaderValue::from_bytes(value.as_bytes()) {
+            detached.set_sensitive(value.is_sensitive());
+            *value = detached;
+        }
+    }
+}
 
 async fn reserve_and_send(
     writer: &mut SendStream<Bytes>,
@@ -91,7 +107,7 @@ mod test {
     use bytes::Bytes;
     use futures::SinkExt;
     use h2::frame::*;
-    use http::{HeaderMap, Method, Uri};
+    use http::{HeaderMap, HeaderValue, Method, Uri};
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio::sync::{oneshot, watch};
     use tokio_stream::StreamExt;
@@ -103,6 +119,27 @@ mod test {
         http::v2::server::{self, handshake, H2Accept, HttpSession},
         Digest,
     };
+
+    #[test]
+    fn test_detach_header_values() {
+        let buffer = Bytes::from(b"0123456789".repeat(400));
+        let value = |range| HeaderValue::from_maybe_shared(buffer.slice(range)).unwrap();
+        let mut secret = value(2..4);
+        secret.set_sensitive(true);
+
+        let mut headers = HeaderMap::new();
+        headers.append("x-id", value(0..1));
+        headers.append("x-id", value(1..2));
+        headers.append("x-secret", secret);
+        super::detach_header_values(&mut headers);
+
+        assert!(buffer.is_unique());
+        let ids: Vec<_> = headers.get_all("x-id").iter().collect();
+        assert_eq!(ids, ["0", "1"]);
+        assert_eq!(headers["x-secret"], "23");
+        assert!(headers["x-secret"].is_sensitive());
+        assert!(!headers["x-id"].is_sensitive());
+    }
 
     #[tokio::test]
     async fn test_client_write_timeout() {
