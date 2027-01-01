@@ -543,13 +543,15 @@ where
     /// For HTTP/1.1 this is a noop if the response is Upgrade or Continue and
     /// Expect: 100-continue was set on the request.
     ///
-    /// This is a noop for h2 because informational responses are always ignored.
+    /// For HTTP/2 this is a noop if the response is Continue and
+    /// Expect: 100-continue was set on the request; 101 Switching Protocols
+    /// is always ignored on HTTP/2 (RFC 9113 §8.1 / §8.6).
     /// Subrequests will always proxy the info response and let the true downstream
     /// decide to ignore or not.
     pub fn set_ignore_info_resp(&mut self, ignore: bool) {
         match self {
             Self::H1(s) => s.set_ignore_info_resp(ignore),
-            Self::H2(_) => {} // always ignored
+            Self::H2(s) => s.set_ignore_info_resp(ignore),
             Self::Subrequest(_) => {}
             Self::Custom(_) => {} // always ignored
         }

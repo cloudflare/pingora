@@ -291,6 +291,9 @@ pub struct HttpSession {
     pub write_timeout: Option<Duration>,
     // How long to wait when draining (discarding) request body
     total_drain_timeout: Option<Duration>,
+    // Whether to ignore informational (1xx) responses other than 100 Continue
+    // when the request carried `Expect: 100-continue`.
+    ignore_info_resp: bool,
 }
 
 /// The outcome of accepting the next event on an HTTP/2 downstream connection.
@@ -362,6 +365,16 @@ fn invalid_request_authority(request: &RequestHeader) -> bool {
             true
         }
     }
+}
+
+fn strip_h1_hop_headers(header: &mut ResponseHeader) {
+    // remove h1 hop headers that cannot be present in H2
+    // https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2
+    header.remove_header(&header::TRANSFER_ENCODING);
+    header.remove_header(&header::CONNECTION);
+    header.remove_header(&header::UPGRADE);
+    header.remove_header(&HeaderName::from_static("keep-alive"));
+    header.remove_header(&HeaderName::from_static("proxy-connection"));
 }
 
 fn account_malformed_stream(malformed_streams: &mut usize) -> Result<()> {
@@ -508,6 +521,7 @@ impl HttpSession {
             digest,
             write_timeout: None,
             total_drain_timeout: None,
+            ignore_info_resp: false,
         })))
     }
 
@@ -613,6 +627,22 @@ impl HttpSession {
         self.total_drain_timeout = timeout;
     }
 
+    /// Sets whether informational responses (1xx) are ignored when writing downstream.
+    ///
+    /// `101 Switching Protocols` is always ignored on HTTP/2 (RFC 9113 §8.1 / §8.6).
+    /// `100 Continue` is still sent if the request carried `Expect: 100-continue`.
+    pub fn set_ignore_info_resp(&mut self, ignore: bool) {
+        self.ignore_info_resp = ignore;
+    }
+
+    fn is_expect_continue_req(&self) -> bool {
+        // https://www.rfc-editor.org/rfc/rfc9110#section-10.1.1
+        self.request_header
+            .headers
+            .get(header::EXPECT)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+    }
+
     /// Get the total drain timeout.
     pub fn get_total_drain_timeout(&self) -> Option<Duration> {
         self.total_drain_timeout
@@ -653,28 +683,35 @@ impl HttpSession {
             return Ok(());
         }
 
-        if header.status.is_informational() {
-            // ignore informational response 1xx header because send_response() can only be called once
-            // https://github.com/hyperium/h2/issues/167
-            debug!("ignoring informational headers");
-            return Ok(());
-        }
-
         if self.response_written.as_ref().is_some() {
             warn!("Response header is already sent, cannot send again");
             return Ok(());
         }
 
+        if header.status.is_informational() {
+            if header.status == StatusCode::SWITCHING_PROTOCOLS {
+                // RFC 9113 §8.1 / §8.6 forbids 101 Switching Protocols in HTTP/2.
+                debug!("ignoring 101 Switching Protocols on h2");
+                return Ok(());
+            }
+            if self.ignore_info_resp
+                && !(header.status == StatusCode::CONTINUE && self.is_expect_continue_req())
+            {
+                debug!("ignoring informational headers: {}", header.status);
+                return Ok(());
+            }
+            strip_h1_hop_headers(&mut header);
+            let resp = Response::from_parts(header.as_owned_parts(), ());
+            return self.send_response.send_informational(resp).or_err(
+                ErrorType::WriteError,
+                "while writing h2 informational response to downstream",
+            );
+        }
+
         /* update headers */
         header.insert_header(header::DATE, get_cached_date())?;
 
-        // remove other h1 hop headers that cannot be present in H2
-        // https://httpwg.org/specs/rfc7540.html#n-connection-specific-header-fields
-        header.remove_header(&header::TRANSFER_ENCODING);
-        header.remove_header(&header::CONNECTION);
-        header.remove_header(&header::UPGRADE);
-        header.remove_header(&HeaderName::from_static("keep-alive"));
-        header.remove_header(&HeaderName::from_static("proxy-connection"));
+        strip_h1_hop_headers(&mut header);
 
         let resp = Response::from_parts(header.as_owned_parts(), ());
 
@@ -2218,5 +2255,242 @@ mod test {
             assert_eq!(gone, expected);
             client_task.abort();
         }
+    }
+
+    async fn read_informational(response: &mut h2::client::ResponseFuture) -> Option<Response<()>> {
+        timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| response.poll_informational(cx)),
+        )
+        .await
+        .expect("timed out waiting for informational response")
+        .map(|res| res.expect("informational response error"))
+    }
+
+    #[tokio::test]
+    async fn test_write_informational_103_and_multiple_before_final() {
+        let (client, server) = duplex(65536);
+        let client_task = tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            let conn_task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let mut h2 = h2.ready().await.unwrap();
+            let request = Request::builder()
+                .uri("https://www.example.com/hints")
+                .body(())
+                .unwrap();
+            let (mut response, _) = h2.send_request(request, true).unwrap();
+
+            let first = read_informational(&mut response)
+                .await
+                .expect("expected first 103");
+            assert_eq!(first.status(), StatusCode::EARLY_HINTS);
+            assert_eq!(
+                first.headers().get(header::LINK).unwrap(),
+                "</style.css>; rel=preload; as=style"
+            );
+            assert!(first.headers().get(header::CONNECTION).is_none());
+            assert!(first.headers().get(header::TRANSFER_ENCODING).is_none());
+            assert!(first.headers().get(header::UPGRADE).is_none());
+            assert!(first.headers().get("keep-alive").is_none());
+            assert!(first.headers().get("proxy-connection").is_none());
+
+            let second = read_informational(&mut response)
+                .await
+                .expect("expected second 103");
+            assert_eq!(second.status(), StatusCode::EARLY_HINTS);
+            assert_eq!(
+                second.headers().get(header::LINK).unwrap(),
+                "</app.js>; rel=preload; as=script"
+            );
+
+            assert!(
+                read_informational(&mut response).await.is_none(),
+                "expected no more informational responses"
+            );
+            let final_resp = response.await.unwrap();
+            assert_eq!(final_resp.status(), StatusCode::OK);
+            conn_task.abort();
+        });
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+        let Some(H2Accept::Session(mut session)) =
+            HttpSession::from_h2_conn(&mut connection, digest.clone())
+                .await
+                .unwrap()
+        else {
+            panic!("expected a session");
+        };
+
+        let mut first = ResponseHeader::build(StatusCode::EARLY_HINTS, None).unwrap();
+        first
+            .insert_header(header::LINK, "</style.css>; rel=preload; as=style")
+            .unwrap();
+        first
+            .insert_header(header::CONNECTION, "keep-alive")
+            .unwrap();
+        first
+            .insert_header(header::TRANSFER_ENCODING, "chunked")
+            .unwrap();
+        first.insert_header(header::UPGRADE, "h2c").unwrap();
+        first.insert_header("keep-alive", "timeout=5").unwrap();
+        first
+            .insert_header("proxy-connection", "keep-alive")
+            .unwrap();
+        session
+            .write_response_header(Box::new(first), false)
+            .unwrap();
+        assert!(session.response_written().is_none());
+
+        let mut second = ResponseHeader::build(StatusCode::EARLY_HINTS, None).unwrap();
+        second
+            .insert_header(header::LINK, "</app.js>; rel=preload; as=script")
+            .unwrap();
+        session
+            .write_response_header(Box::new(second), false)
+            .unwrap();
+        assert!(session.response_written().is_none());
+
+        // 101 Switching Protocols must be ignored on HTTP/2.
+        let switching = ResponseHeader::build(StatusCode::SWITCHING_PROTOCOLS, None).unwrap();
+        session
+            .write_response_header(Box::new(switching), false)
+            .unwrap();
+        assert!(session.response_written().is_none());
+
+        let ok = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        session.write_response_header(Box::new(ok), true).unwrap();
+        assert!(session.response_written().is_some());
+
+        // Informational responses after the final header must be ignored.
+        let late = ResponseHeader::build(StatusCode::EARLY_HINTS, None).unwrap();
+        session
+            .write_response_header(Box::new(late), false)
+            .unwrap();
+        drop(session);
+
+        let _ = timeout(
+            Duration::from_secs(1),
+            HttpSession::from_h2_conn(&mut connection, digest),
+        )
+        .await;
+        client_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_set_ignore_info_resp_suppresses_103_and_preserves_expect_100() {
+        let (client, server) = duplex(65536);
+        let client_task = tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            let conn_task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            // Request without Expect: 100-continue — both 100 and 103 must be suppressed.
+            let mut h2 = h2.ready().await.unwrap();
+            let req_no_expect = Request::builder()
+                .uri("https://www.example.com/no-expect")
+                .body(())
+                .unwrap();
+            let (mut resp_no_expect, _) = h2.send_request(req_no_expect, true).unwrap();
+            assert!(
+                read_informational(&mut resp_no_expect).await.is_none(),
+                "1xx should be suppressed when ignore_info_resp is true"
+            );
+            assert_eq!(resp_no_expect.await.unwrap().status(), StatusCode::OK);
+
+            // Request with Expect: 100-continue — 100 must be sent, 103 must be suppressed.
+            let mut h2 = h2.ready().await.unwrap();
+            let req_expect = Request::builder()
+                .method(Method::POST)
+                .uri("https://www.example.com/expect")
+                .header(header::EXPECT, "100-Continue")
+                .body(())
+                .unwrap();
+            let (mut resp_expect, _) = h2.send_request(req_expect, false).unwrap();
+            let interim = read_informational(&mut resp_expect)
+                .await
+                .expect("expected 100 Continue for Expect: 100-continue");
+            assert_eq!(interim.status(), StatusCode::CONTINUE);
+            assert!(
+                read_informational(&mut resp_expect).await.is_none(),
+                "103 should still be suppressed when ignore_info_resp is true"
+            );
+            assert_eq!(resp_expect.await.unwrap().status(), StatusCode::OK);
+
+            conn_task.abort();
+        });
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+
+        // First request: no Expect header.
+        let Some(H2Accept::Session(mut session1)) =
+            HttpSession::from_h2_conn(&mut connection, digest.clone())
+                .await
+                .unwrap()
+        else {
+            panic!("expected first session");
+        };
+        session1.set_ignore_info_resp(true);
+        session1
+            .write_response_header(
+                Box::new(ResponseHeader::build(StatusCode::CONTINUE, None).unwrap()),
+                false,
+            )
+            .unwrap();
+        session1
+            .write_response_header(
+                Box::new(ResponseHeader::build(StatusCode::EARLY_HINTS, None).unwrap()),
+                false,
+            )
+            .unwrap();
+        session1
+            .write_response_header(
+                Box::new(ResponseHeader::build(StatusCode::OK, None).unwrap()),
+                true,
+            )
+            .unwrap();
+        drop(session1);
+
+        // Second request: Expect: 100-continue.
+        let Some(H2Accept::Session(session2)) =
+            HttpSession::from_h2_conn(&mut connection, digest.clone())
+                .await
+                .unwrap()
+        else {
+            panic!("expected second session");
+        };
+        let mut wrapped = crate::protocols::http::ServerSession::new_http2(session2);
+        wrapped.set_ignore_info_resp(true);
+        wrapped
+            .write_response_header(Box::new(
+                ResponseHeader::build(StatusCode::EARLY_HINTS, None).unwrap(),
+            ))
+            .await
+            .unwrap();
+        wrapped
+            .write_response_header(Box::new(
+                ResponseHeader::build(StatusCode::CONTINUE, None).unwrap(),
+            ))
+            .await
+            .unwrap();
+        wrapped
+            .write_response_header(Box::new(
+                ResponseHeader::build(StatusCode::OK, None).unwrap(),
+            ))
+            .await
+            .unwrap();
+        wrapped.finish_body().await.unwrap();
+        drop(wrapped);
+
+        let _ = timeout(
+            Duration::from_secs(1),
+            HttpSession::from_h2_conn(&mut connection, digest),
+        )
+        .await;
+        client_task.await.unwrap();
     }
 }
