@@ -273,12 +273,14 @@ impl BodyWriter {
                     return Ok(None);
                 }
                 let mut to_write = total - written;
-                if to_write < bytes.len() {
+                let to_send = if to_write < bytes.len() {
                     warn!("Trying to write data over content-length (subrequest): {total}");
+                    bytes.slice(..to_write)
                 } else {
                     to_write = bytes.len();
-                }
-                let res = tx.send(HttpTask::Body(Some(bytes), false)).await;
+                    bytes
+                };
+                let res = tx.send(HttpTask::Body(Some(to_send), false)).await;
                 match res {
                     Ok(()) => {
                         self.body_mode = BM::ContentLength(total, written + to_write);
@@ -575,6 +577,56 @@ mod tests {
             rx.try_recv().unwrap_err(),
             mpsc::error::TryRecvError::Disconnected
         );
+    }
+
+    #[tokio::test]
+    async fn write_body_cl_truncates_over_content_length() {
+        init_log();
+        let (mut tx, mut rx) = mpsc::channel::<HttpTask>(TASK_BUFFER_SIZE);
+        let mut body_writer = BodyWriter::new();
+        body_writer.init_content_length(5);
+
+        let res = body_writer
+            .write_body(&mut tx, Bytes::from_static(b"ab"))
+            .await
+            .unwrap();
+        assert_eq!(res, Some(2));
+        assert_eq!(body_writer.body_mode, BodyMode::ContentLength(5, 2));
+
+        let res = body_writer
+            .write_body(&mut tx, Bytes::from_static(b"cdefgh"))
+            .await
+            .unwrap();
+        assert_eq!(res, Some(3));
+        assert_eq!(body_writer.body_mode, BodyMode::ContentLength(5, 5));
+
+        let res = body_writer
+            .write_body(&mut tx, Bytes::from_static(b"ij"))
+            .await
+            .unwrap();
+        assert_eq!(res, None);
+        assert_eq!(body_writer.body_mode, BodyMode::ContentLength(5, 5));
+
+        let res = body_writer.finish(&mut tx).await.unwrap();
+        assert_eq!(res, Some(5));
+        assert_eq!(body_writer.body_mode, BodyMode::Complete(5));
+
+        match rx.try_recv().unwrap() {
+            HttpTask::Body(b, end) => {
+                assert_eq!(b.unwrap().as_ref(), b"ab");
+                assert!(!end);
+            }
+            task => panic!("unexpected task {task:?}"),
+        }
+        match rx.try_recv().unwrap() {
+            HttpTask::Body(b, end) => {
+                assert_eq!(b.unwrap().as_ref(), b"cde");
+                assert!(!end);
+            }
+            task => panic!("unexpected task {task:?}"),
+        }
+        assert!(matches!(rx.try_recv().unwrap(), HttpTask::Done));
+        assert_eq!(rx.try_recv().unwrap_err(), mpsc::error::TryRecvError::Empty);
     }
 
     #[tokio::test]
