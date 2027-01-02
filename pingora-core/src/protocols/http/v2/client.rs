@@ -39,14 +39,28 @@ use crate::protocols::{Digest, SocketAddr, UniqueIDType};
 
 pub const PING_TIMEDOUT: ErrorType = ErrorType::new("PingTimedout");
 
+/// Next HTTP/2 response header frame yielded by a client stream.
+enum NextResponseHeader {
+    Informational(http::Response<()>),
+    Final(http::Response<RecvStream>),
+}
+
 /// Validate response headers after HTTP/2 decoding but before Pingora accepts
 /// them as an upstream response.
 ///
-/// Reconciles `Content-Length` per RFC 9110 section 8.6 (hyper parity):
-/// identical duplicates and comma-combined identical values are accepted while
-/// differing or unparseable values are rejected, so an ambiguous H2 response is
-/// not forwarded to a downstream H1 or custom session.
+/// Rejects `Content-Length` on informational (`1xx`) responses per RFC 9110
+/// section 8.6, and reconciles `Content-Length` per RFC 9110 section 8.6 (hyper
+/// parity): identical duplicates and comma-combined identical values are
+/// accepted while differing or unparseable values are rejected, so an ambiguous
+/// H2 response is not forwarded to a downstream H1 or custom session.
 fn validate_response_header(header: &ResponseHeader) -> Result<()> {
+    if header.status.is_informational() && header.headers.contains_key(http::header::CONTENT_LENGTH)
+    {
+        return Error::e_explain(
+            InvalidHTTPHeader,
+            "informational response must not contain Content-Length",
+        );
+    }
     validate_content_length_without_transfer_encoding(&header.headers)
 }
 
@@ -190,28 +204,59 @@ impl Http2Session {
         Ok(())
     }
 
-    /// Read the response header
-    pub async fn read_response_header(&mut self) -> Result<()> {
-        // TODO: how to read 1xx headers?
-        // https://github.com/hyperium/h2/issues/167
+    fn reject_response_stream(&mut self, reason: Reason) {
+        if let Some(mut send_body) = self.send_body.take() {
+            send_body.send_reset(reason);
+        }
+        self.resp_fut = None;
+    }
 
-        if self.response_header.is_some() {
+    /// Read the response header.
+    ///
+    /// This method can be called multiple times when the upstream sends
+    /// informational (`1xx`) response headers before the final response.
+    /// `101 Switching Protocols` is rejected on HTTP/2 (RFC 9113 sections 8.1 and 8.6).
+    pub async fn read_response_header(&mut self) -> Result<()> {
+        if self.response_body_reader.is_some() {
             panic!("H2 response header is already read")
         }
 
         let read_timeout = self.read_timeout;
-        let res = match read_timeout {
-            Some(t) => timeout(t, std::future::poll_fn(|cx| self.poll_response_header(cx)))
-                .await
-                .map_err(|_| Error::explain(ReadTimedout, "while reading h2 response header"))
-                .map_err(|e| self.handle_err(e))?,
-            None => std::future::poll_fn(|cx| self.poll_response_header(cx)).await,
+        let next = match read_timeout {
+            Some(t) => timeout(
+                t,
+                std::future::poll_fn(|cx| self.poll_next_response_header(cx)),
+            )
+            .await
+            .map_err(|_| Error::explain(ReadTimedout, "while reading h2 response header"))
+            .map_err(|e| self.handle_err(e))?,
+            None => std::future::poll_fn(|cx| self.poll_next_response_header(cx)).await,
         };
-        let (resp, body_reader) = res.map_err(handle_read_header_error)?.into_parts();
-        let response_header = ResponseHeader::from(resp);
-        validate_response_header(&response_header)?;
-        self.response_header = Some(response_header);
-        self.response_body_reader = Some(body_reader);
+        match next.map_err(handle_read_header_error)? {
+            NextResponseHeader::Informational(resp) => {
+                let (resp, ()) = resp.into_parts();
+                let response_header = ResponseHeader::from(resp);
+                if response_header.status == http::StatusCode::SWITCHING_PROTOCOLS {
+                    self.reject_response_stream(Reason::PROTOCOL_ERROR);
+                    return Error::e_explain(
+                        H2Error,
+                        "received forbidden 101 Switching Protocols on h2",
+                    );
+                }
+                if let Err(err) = validate_response_header(&response_header) {
+                    self.reject_response_stream(Reason::PROTOCOL_ERROR);
+                    return Err(err);
+                }
+                self.response_header = Some(response_header);
+            }
+            NextResponseHeader::Final(resp) => {
+                let (resp, body_reader) = resp.into_parts();
+                let response_header = ResponseHeader::from(resp);
+                validate_response_header(&response_header)?;
+                self.response_header = Some(response_header);
+                self.response_body_reader = Some(body_reader);
+            }
+        }
 
         Ok(())
     }
@@ -237,6 +282,41 @@ impl Http2Session {
         self.response_body_reader = Some(body_reader);
 
         Poll::Ready(Ok(()))
+    }
+
+    fn poll_next_response_header(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::result::Result<NextResponseHeader, h2::Error>> {
+        if self.response_body_reader.is_some() {
+            panic!("H2 response header is already read")
+        }
+
+        let Some(mut resp_fut) = self.resp_fut.take() else {
+            panic!("Try to take response header, but it is already taken")
+        };
+
+        match resp_fut.poll_informational(cx) {
+            Poll::Ready(Some(Ok(resp))) => {
+                self.resp_fut = Some(resp_fut);
+                return Poll::Ready(Ok(NextResponseHeader::Informational(resp)));
+            }
+            Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(err)),
+            Poll::Pending => {
+                self.resp_fut = Some(resp_fut);
+                return Poll::Pending;
+            }
+            Poll::Ready(None) => {}
+        }
+
+        match resp_fut.poll_unpin(cx) {
+            Poll::Ready(Ok(res)) => Poll::Ready(Ok(NextResponseHeader::Final(res))),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => {
+                self.resp_fut = Some(resp_fut);
+                Poll::Pending
+            }
+        }
     }
 
     fn poll_response_header(
@@ -734,7 +814,11 @@ mod tests_h2 {
             while let Some(_result) = conn.accept().await {}
         });
 
-        let (send_req, connection) = h2::client::handshake(client_io).await.unwrap();
+        let (send_req, connection) = h2::client::Builder::new()
+            .reset_stream_duration(Duration::ZERO)
+            .handshake(client_io)
+            .await
+            .unwrap();
         let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
         let ping_timeout = Arc::new(AtomicBool::new(false));
         let connection_task = tokio::spawn(async move {
@@ -839,7 +923,11 @@ mod tests_h2 {
         });
 
         // Client: build Http2Session and read response
-        let (send_req, connection) = h2::client::handshake(client_io).await.unwrap();
+        let (send_req, connection) = h2::client::Builder::new()
+            .reset_stream_duration(Duration::ZERO)
+            .handshake(client_io)
+            .await
+            .unwrap();
         let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
         let ping_timeout = Arc::new(AtomicBool::new(false));
         tokio::spawn(async move {
@@ -905,5 +993,172 @@ mod tests_h2 {
             .append_header(http::header::CONTENT_LENGTH, "5, 5")
             .unwrap();
         assert!(validate_response_header(&response).is_ok());
+    }
+
+    async fn session_with_server<F, Fut>(
+        handler: F,
+    ) -> (
+        Http2Session,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: FnOnce(h2::server::SendResponse<Bytes>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (client_io, server_io) = duplex(65536);
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            if let Some(result) = conn.accept().await {
+                let (_req, send_resp) = result.unwrap();
+                // Drive the connection loop concurrently so queued 1xx frames flush while waiting.
+                let handler_task = tokio::spawn(handler(send_resp));
+                while let Some(_res) = conn.accept().await {}
+                let _ = handler_task.await;
+            }
+        });
+
+        let (send_req, connection) = h2::client::Builder::new()
+            .reset_stream_duration(Duration::ZERO)
+            .handshake(client_io)
+            .await
+            .unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let ping_timeout = Arc::new(AtomicBool::new(false));
+        let connection_task = tokio::spawn(async move {
+            let _ = connection.await;
+            let _ = closed_tx.send(true);
+        });
+
+        let conn_ref = crate::connectors::http::v2::ConnectionRef::new(
+            send_req.clone(),
+            closed_rx,
+            ping_timeout,
+            0,
+            1,
+            Digest::default(),
+        );
+        let mut h2s = Http2Session::new(send_req, conn_ref);
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header(http::header::HOST, "example.com")
+            .unwrap();
+        h2s.write_request_header(Box::new(req), true).unwrap();
+        (h2s, server_task, connection_task)
+    }
+
+    #[tokio::test]
+    async fn read_response_header_returns_informational_103_before_final_200() {
+        let (release_tx, release_rx) = oneshot::channel();
+        let (mut h2s, server_task, connection_task) =
+            session_with_server(|mut send_resp| async move {
+                let hint_one = Response::builder()
+                    .status(StatusCode::EARLY_HINTS)
+                    .header(http::header::LINK, "</style.css>; rel=preload; as=style")
+                    .body(())
+                    .unwrap();
+                send_resp.send_informational(hint_one).unwrap();
+                let hint_two = Response::builder()
+                    .status(StatusCode::EARLY_HINTS)
+                    .header(http::header::LINK, "</app.js>; rel=preload; as=script")
+                    .body(())
+                    .unwrap();
+                send_resp.send_informational(hint_two).unwrap();
+                let _ = release_rx.await;
+
+                let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                let mut body = send_resp.send_response(resp, false).unwrap();
+                body.send_data(Bytes::from_static(b"ok"), true).unwrap();
+            })
+            .await;
+
+        for expected_link in [
+            "</style.css>; rel=preload; as=style",
+            "</app.js>; rel=preload; as=script",
+        ] {
+            h2s.read_response_header().await.unwrap();
+            let header = h2s.response_header().unwrap();
+            assert_eq!(header.status, StatusCode::EARLY_HINTS);
+            assert_eq!(
+                header.headers.get(http::header::LINK).unwrap(),
+                expected_link
+            );
+            assert!(h2s.response_body_reader.is_none());
+            assert!(h2s.resp_fut.is_some());
+        }
+
+        // Timeout while awaiting final headers must keep the pending future alive.
+        h2s.read_timeout = Some(Duration::from_millis(10));
+        let err = h2s.read_response_header().await.unwrap_err();
+        assert!(
+            matches!(err.etype, ReadTimedout),
+            "unexpected error: {err:?}"
+        );
+        assert!(h2s.resp_fut.is_some());
+        assert_eq!(
+            h2s.response_header().unwrap().status,
+            StatusCode::EARLY_HINTS
+        );
+
+        h2s.read_timeout = None;
+        release_tx.send(()).unwrap();
+        h2s.read_response_header().await.unwrap();
+        assert_eq!(h2s.response_header().unwrap().status, StatusCode::OK);
+        assert!(h2s.response_body_reader.is_some());
+        let body = h2s.read_response_body().await.unwrap().unwrap();
+        assert_eq!(&body[..], b"ok");
+        assert!(h2s.read_response_body().await.unwrap().is_none());
+
+        drop(h2s);
+        let _ = tokio::time::timeout(Duration::from_secs(2), connection_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn read_response_header_rejects_forbidden_101_on_h2() {
+        let (mut h2s, server_task, connection_task) =
+            session_with_server(|mut send_resp| async move {
+                let switching = Response::builder()
+                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                    .body(())
+                    .unwrap();
+                send_resp.send_informational(switching).unwrap();
+                let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                send_resp.send_response(resp, true).unwrap();
+            })
+            .await;
+
+        let err = h2s.read_response_header().await.unwrap_err();
+        assert_eq!(err.etype(), &H2Error);
+        assert!(h2s.resp_fut.is_none());
+        assert!(h2s.response_header().is_none());
+
+        drop(h2s);
+        let _ = tokio::time::timeout(Duration::from_secs(2), connection_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn read_response_header_rejects_content_length_in_1xx() {
+        let (mut h2s, server_task, connection_task) =
+            session_with_server(|mut send_resp| async move {
+                let invalid_hint = Response::builder()
+                    .status(StatusCode::EARLY_HINTS)
+                    .header(http::header::CONTENT_LENGTH, "5")
+                    .body(())
+                    .unwrap();
+                send_resp.send_informational(invalid_hint).unwrap();
+                let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                send_resp.send_response(resp, true).unwrap();
+            })
+            .await;
+
+        let err = h2s.read_response_header().await.unwrap_err();
+        assert_eq!(err.etype(), &InvalidHTTPHeader);
+        assert!(h2s.resp_fut.is_none());
+        assert!(h2s.response_header().is_none());
+
+        drop(h2s);
+        let _ = tokio::time::timeout(Duration::from_secs(2), connection_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 }
