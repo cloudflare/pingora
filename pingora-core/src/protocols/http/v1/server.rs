@@ -1520,6 +1520,14 @@ impl HttpSession {
         self.abort_on_close = abort;
     }
 
+    /// Controls whether non-empty HTTP/1 chunked request trailers are rejected instead of
+    /// silently discarded.
+    ///
+    /// Defaults to `false` to preserve legacy discard behavior.
+    pub fn set_reject_trailers(&mut self, reject: bool) {
+        self.body_reader.set_reject_trailers(reject);
+    }
+
     /// Return the [Digest] of the connection.
     pub fn digest(&self) -> &Digest {
         &self.digest

@@ -47,6 +47,7 @@ const TRAILERS_END: &[u8; 4] = &[CR, LF, CR, LF];
 pub const INVALID_CHUNK: ErrorType = ErrorType::new("InvalidChunk");
 pub const INVALID_TRAILER_END: ErrorType = ErrorType::new("InvalidTrailerEnd");
 pub const PREMATURE_BODY_END: ErrorType = ErrorType::new("PrematureBodyEnd");
+pub const UNSUPPORTED_TRAILER: ErrorType = ErrorType::new("UnsupportedTrailer");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParseState {
@@ -151,6 +152,7 @@ pub struct BodyReader {
     rewind_buf_len: usize,
     upstream: bool,
     body_buf_overread: Option<BytesMut>,
+    reject_trailers: bool,
 }
 
 impl BodyReader {
@@ -162,7 +164,15 @@ impl BodyReader {
             rewind_buf_len: 0,
             upstream,
             body_buf_overread: None,
+            reject_trailers: false,
         }
+    }
+
+    /// Controls whether non-empty HTTP/1 chunked trailers are rejected instead of discarded.
+    ///
+    /// Defaults to `false` to preserve legacy discard behavior.
+    pub fn set_reject_trailers(&mut self, reject: bool) {
+        self.reject_trailers = reject;
     }
 
     pub fn need_init(&self) -> bool {
@@ -920,7 +930,11 @@ impl BodyReader {
                             break;
                         }
                     }
-                    match Self::parse_trailers_end(&mut self.body_state, buf)? {
+                    match Self::parse_trailers_end(
+                        &mut self.body_state,
+                        buf,
+                        self.reject_trailers,
+                    )? {
                         TrailersEndParseState::NotEnd(next_parse_index) => {
                             trace!(
                                 "Parsing chunk end for buf {:?}, resume at {next_parse_index}",
@@ -953,6 +967,7 @@ impl BodyReader {
     fn parse_trailers_end(
         body_state: &mut ParseState,
         buf: &[u8],
+        reject_trailers: bool,
     ) -> Result<TrailersEndParseState> {
         assert!(!buf.is_empty(), "parse_trailers_end given empty buffer");
 
@@ -966,8 +981,15 @@ impl BodyReader {
                 let buf = &buf[..to_read];
 
                 // If the start of the buf is not CRLF and we are not in the middle of reading a
-                // valid CRLF sequence, return to let caller seek for next CRLF
+                // valid CRLF sequence, either reject trailers when opted in or seek for next CRLF.
                 if end_read % 2 == 0 && buf[0] != CR && buf[0] != LF {
+                    if reject_trailers {
+                        *body_state = body_state.done(0);
+                        return Error::e_explain(
+                            UNSUPPORTED_TRAILER,
+                            "HTTP/1 chunked trailers are not supported",
+                        );
+                    }
                     trace!(
                         "parse trailers end {:?}, not CRLF sequence",
                         String::from_utf8_lossy(buf).escape_default(),
@@ -3570,6 +3592,120 @@ mod tests {
         assert_eq!(*e.etype(), INVALID_TRAILER_END);
         assert_eq!(body_reader.body_state, ParseState::Done(1));
         assert_eq!(body_reader.get_body_overread(), None);
+    }
+
+    #[tokio::test]
+    async fn read_chunked_reject_trailers_allows_empty_terminator() {
+        init_log();
+        let input = b"5\r\nhello\r\n0\r\n\r\n";
+        let mut mock_io = Builder::new().read(&input[..]).build();
+        let mut body_reader = BodyReader::new(false);
+        body_reader.set_reject_trailers(true);
+        body_reader.init_chunked(b"");
+
+        let res = body_reader.read_body(&mut mock_io).await.unwrap().unwrap();
+        assert_eq!(b"hello", body_reader.get_body(&res));
+        let res = body_reader.read_body(&mut mock_io).await.unwrap();
+        assert_eq!(res, None);
+        assert_eq!(body_reader.body_state, ParseState::Complete(5));
+        assert_eq!(body_reader.get_body_overread(), None);
+    }
+
+    #[tokio::test]
+    async fn read_chunked_reject_trailers_allows_fragmented_terminator() {
+        init_log();
+        let mut mock_io = Builder::new()
+            .read(b"5\r\nhello\r\n0\r\n")
+            .read(b"\r")
+            .read(b"\n")
+            .build();
+        let mut body_reader = BodyReader::new(false);
+        body_reader.set_reject_trailers(true);
+        body_reader.init_chunked(b"");
+
+        let res = body_reader.read_body(&mut mock_io).await.unwrap().unwrap();
+        assert_eq!(b"hello", body_reader.get_body(&res));
+        let res = body_reader.read_body(&mut mock_io).await.unwrap().unwrap();
+        assert_eq!(res, BufRef::new(0, 0));
+        assert_eq!(body_reader.body_state, ParseState::ChunkedFinal(5, 0, 0, 2));
+        let res = body_reader.read_body(&mut mock_io).await.unwrap().unwrap();
+        assert_eq!(res, BufRef::new(0, 0));
+        assert_eq!(body_reader.body_state, ParseState::ChunkedFinal(5, 0, 0, 3));
+        let res = body_reader.read_body(&mut mock_io).await.unwrap();
+        assert_eq!(res, None);
+        assert_eq!(body_reader.body_state, ParseState::Complete(5));
+        assert_eq!(body_reader.get_body_overread(), None);
+    }
+
+    #[tokio::test]
+    async fn read_chunked_reject_trailers_rejects_non_empty_and_preserves_legacy_default() {
+        init_log();
+        let input = b"5\r\nhello\r\n0\r\nx-checksum: abc\r\n\r\n";
+
+        // Default (false) preserves legacy discard behavior.
+        let mut mock_legacy = Builder::new().read(&input[..]).build();
+        let mut legacy_reader = BodyReader::new(false);
+        legacy_reader.init_chunked(b"");
+        let res = legacy_reader
+            .read_body(&mut mock_legacy)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b"hello", legacy_reader.get_body(&res));
+        let res = legacy_reader
+            .read_body(&mut mock_legacy)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, BufRef::new(0, 0));
+        let res = legacy_reader.read_body(&mut mock_legacy).await.unwrap();
+        assert_eq!(res, None);
+        assert_eq!(legacy_reader.body_state, ParseState::Complete(5));
+
+        // Opt-in (true) rejects non-empty trailers in the same buffer.
+        let mut mock_reject = Builder::new().read(&input[..]).build();
+        let mut reject_reader = BodyReader::new(false);
+        reject_reader.set_reject_trailers(true);
+        reject_reader.init_chunked(b"");
+        let res = reject_reader
+            .read_body(&mut mock_reject)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b"hello", reject_reader.get_body(&res));
+        let res = reject_reader
+            .read_body(&mut mock_reject)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, BufRef::new(0, 0));
+        let err = reject_reader.read_body(&mut mock_reject).await.unwrap_err();
+        assert_eq!(*err.etype(), UNSUPPORTED_TRAILER);
+        assert_eq!(reject_reader.body_state, ParseState::Done(5));
+
+        // Opt-in (true) also rejects trailers arriving in a separate read.
+        let mut mock_split = Builder::new()
+            .read(b"5\r\nhello\r\n0\r\n")
+            .read(b"x-checksum: abc\r\n\r\n")
+            .build();
+        let mut split_reader = BodyReader::new(false);
+        split_reader.set_reject_trailers(true);
+        split_reader.init_chunked(b"");
+        let res = split_reader
+            .read_body(&mut mock_split)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b"hello", split_reader.get_body(&res));
+        let res = split_reader
+            .read_body(&mut mock_split)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, BufRef::new(0, 0));
+        let err = split_reader.read_body(&mut mock_split).await.unwrap_err();
+        assert_eq!(*err.etype(), UNSUPPORTED_TRAILER);
+        assert_eq!(split_reader.body_state, ParseState::Done(5));
     }
 
     #[tokio::test]
