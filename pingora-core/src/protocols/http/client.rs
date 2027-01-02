@@ -140,9 +140,9 @@ impl<S: Session> HttpSession<S> {
         }
     }
 
-    /// Read the response header from the server
-    /// For http1, this function can be called multiple times, if the headers received are just
-    /// informational headers.
+    /// Read the response header from the server.
+    /// For HTTP/1 and HTTP/2, this function can be called multiple times if the headers received
+    /// are informational (`1xx`) headers.
     pub async fn read_response_header(&mut self) -> Result<()> {
         match self {
             HttpSession::H1(h1) => {

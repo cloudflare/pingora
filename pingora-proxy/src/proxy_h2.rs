@@ -1331,18 +1331,50 @@ fn upstream_stopped_upload_early(client_body: &mut h2::SendStream<Bytes>) -> boo
     )
 }
 
+const MAX_INFORMATIONAL_RESPONSES: usize = 32;
+
 /* Read response header, body and trailer from h2 upstream and send them to tx */
 pub(crate) async fn pipe_up_to_down_response(
     client: &mut Http2Session,
     tx: mpsc::Sender<HttpTask>,
     pipe_state: Arc<AtomicU8>,
 ) -> Result<()> {
-    client
-        .read_response_header()
-        .await
-        .map_err(|e| e.into_up())?; // should we send the error as an HttpTask?
+    let mut informational_count = 0usize;
+    let resp_header = loop {
+        client
+            .read_response_header()
+            .await
+            .map_err(|e| e.into_up())?; // should we send the error as an HttpTask?
 
-    let resp_header = Box::new(client.response_header().expect("just read").clone());
+        let resp_header = Box::new(client.response_header().expect("just read").clone());
+        if resp_header.status.is_informational() {
+            // RFC 9113 sections 8.1 and 8.6 forbid 101 Switching Protocols on HTTP/2.
+            if resp_header.status == StatusCode::SWITCHING_PROTOCOLS {
+                return Error::e_explain(
+                    H2Error,
+                    "received forbidden 101 Switching Protocols from h2 upstream",
+                )
+                .map_err(|e| e.into_up());
+            }
+            if informational_count >= MAX_INFORMATIONAL_RESPONSES {
+                return Error::e_explain(
+                    H2Error,
+                    "too many informational responses from h2 upstream",
+                )
+                .map_err(|e| e.into_up());
+            }
+            informational_count += 1;
+            let send_result = tx.send(HttpTask::Header(resp_header, false)).await;
+            if send_result.is_err()
+                && PipeState::is_downstream_complete(pipe_state.load(Ordering::Acquire))
+            {
+                return Ok(());
+            }
+            send_result.or_err(InternalError, "sending h2 informational headers to pipe")?;
+            continue;
+        }
+        break resp_header;
+    };
 
     match client.check_response_end_or_error() {
         Ok(eos) => {
@@ -2944,5 +2976,156 @@ mod tests {
             let outcome = run_h2_client_upload_stop(path, source, false).await;
             assert_h2_client_got_early_response(outcome, path);
         }
+    }
+
+    #[tokio::test]
+    async fn pipe_up_to_down_response_forwards_103_before_final_200() {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            if let Some(result) = conn.accept().await {
+                let (_req, mut send_resp) = result.unwrap();
+                let hint = http::Response::builder()
+                    .status(StatusCode::EARLY_HINTS)
+                    .header(http::header::LINK, "</style.css>; rel=preload; as=style")
+                    .body(())
+                    .unwrap();
+                send_resp.send_informational(hint).unwrap();
+                let resp = http::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(())
+                    .unwrap();
+                let mut body = send_resp.send_response(resp, false).unwrap();
+                body.send_data(Bytes::from_static(b"ok"), true).unwrap();
+                conn.graceful_shutdown();
+            }
+            while let Some(_res) = conn.accept().await {}
+        });
+
+        let (send_req, connection) = h2::client::handshake(client_io).await.unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let conn_task = tokio::spawn(async move {
+            let _ = connection.await;
+            let _ = closed_tx.send(true);
+        });
+        let conn_ref = pingora_core::connectors::http::v2::ConnectionRef::new(
+            send_req.clone(),
+            closed_rx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            0,
+            1,
+            pingora_core::protocols::Digest::default(),
+        );
+        let mut h2s = conn_ref.spawn_stream().await.unwrap().unwrap();
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header(http::header::HOST, "example.com")
+            .unwrap();
+        h2s.write_request_header(Box::new(req), true).unwrap();
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        pipe_up_to_down_response(&mut h2s, tx, pipe_state)
+            .await
+            .unwrap();
+
+        match rx.recv().await.unwrap() {
+            HttpTask::Header(header, eos) => {
+                assert_eq!(header.status, StatusCode::EARLY_HINTS);
+                assert_eq!(
+                    header.headers.get(http::header::LINK).unwrap(),
+                    "</style.css>; rel=preload; as=style"
+                );
+                assert!(!eos);
+            }
+            other => panic!("expected 103 header task, got {other:?}"),
+        }
+        match rx.recv().await.unwrap() {
+            HttpTask::Header(header, eos) => {
+                assert_eq!(header.status, StatusCode::OK);
+                assert!(!eos);
+            }
+            other => panic!("expected 200 header task, got {other:?}"),
+        }
+        match rx.recv().await.unwrap() {
+            HttpTask::Body(Some(data), eos) => {
+                assert_eq!(&data[..], b"ok");
+                assert!(eos);
+            }
+            other => panic!("expected body task, got {other:?}"),
+        }
+        assert!(matches!(rx.recv().await.unwrap(), HttpTask::Done));
+
+        drop(h2s);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn_task).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn pipe_up_to_down_response_rejects_excessive_1xx_responses() {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            if let Some(result) = conn.accept().await {
+                let (_req, mut send_resp) = result.unwrap();
+                for _ in 0..=MAX_INFORMATIONAL_RESPONSES {
+                    let hint = http::Response::builder()
+                        .status(StatusCode::EARLY_HINTS)
+                        .body(())
+                        .unwrap();
+                    if send_resp.send_informational(hint).is_err() {
+                        break;
+                    }
+                }
+                let resp = http::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(())
+                    .unwrap();
+                let _ = send_resp.send_response(resp, true);
+                conn.graceful_shutdown();
+            }
+            while let Some(_res) = conn.accept().await {}
+        });
+
+        let (send_req, connection) = h2::client::handshake(client_io).await.unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let conn_task = tokio::spawn(async move {
+            let _ = connection.await;
+            let _ = closed_tx.send(true);
+        });
+        let conn_ref = pingora_core::connectors::http::v2::ConnectionRef::new(
+            send_req.clone(),
+            closed_rx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            0,
+            1,
+            pingora_core::protocols::Digest::default(),
+        );
+        let mut h2s = conn_ref.spawn_stream().await.unwrap().unwrap();
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header(http::header::HOST, "example.com")
+            .unwrap();
+        h2s.write_request_header(Box::new(req), true).unwrap();
+
+        let (tx, mut rx) = mpsc::channel(MAX_INFORMATIONAL_RESPONSES + 4);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let err = pipe_up_to_down_response(&mut h2s, tx, pipe_state)
+            .await
+            .unwrap_err();
+        assert_eq!(err.etype(), &H2Error);
+        assert_eq!(err.esource(), &ErrorSource::Upstream);
+
+        let mut seen = 0usize;
+        while let Ok(task) = rx.try_recv() {
+            assert!(matches!(
+                task,
+                HttpTask::Header(ref header, false) if header.status == StatusCode::EARLY_HINTS
+            ));
+            seen += 1;
+        }
+        assert_eq!(seen, MAX_INFORMATIONAL_RESPONSES);
+
+        drop(h2s);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn_task).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
     }
 }
