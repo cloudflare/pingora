@@ -584,6 +584,20 @@ where
         }
     }
 
+    /// Controls whether non-empty HTTP/1 chunked request trailers are rejected instead of
+    /// silently discarded.
+    ///
+    /// Defaults to `false` to preserve legacy discard behavior.
+    /// Only meaningful for H1 (TCP). Noop for H2/subrequest/custom.
+    pub fn set_reject_trailers(&mut self, reject: bool) {
+        match self {
+            Self::H1(s) => s.set_reject_trailers(reject),
+            Self::H2(_) => {}
+            Self::Subrequest(_) => {}
+            Self::Custom(_) => {}
+        }
+    }
+
     /// Return a digest of the request including the method, path and Host header
     // TODO: make this use a `Formatter`
     pub fn request_summary(&self) -> String {
